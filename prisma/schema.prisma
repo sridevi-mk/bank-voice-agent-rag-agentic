@@ -1,0 +1,97 @@
+// Prisma schema for bank voice agent MVP foundation
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum IntentName {
+  get_balance
+  get_recent_transactions
+  card_status
+  transfer_funds
+  block_card
+  fraud_help
+  support
+}
+
+enum ActionStatus {
+  pending
+  confirmed
+  rejected
+  blocked
+  failed
+  completed
+}
+
+enum RiskLevel {
+  low
+  medium
+  high
+}
+
+model User {
+  id         String   @id @default(uuid())
+  phone      String   @unique
+  name       String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  sessions   VoiceSession[]
+  intents    VoiceIntent[]
+  audits     AuditEvent[]
+}
+
+model VoiceSession {
+  id                 String   @id @default(uuid())
+  userId             String
+  callerId           String
+  state              String
+  riskLevel          RiskLevel @default(low)
+  pendingIntent      String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+  endedAt            DateTime?
+
+  user               User     @relation(fields: [userId], references: [id])
+
+  intents            VoiceIntent[]
+  audits             AuditEvent[]
+
+  @@index([userId])
+}
+
+model VoiceIntent {
+  id          String      @id @default(uuid())
+  sessionId   String
+  intent      IntentName
+  confidence  Float
+  payloadJson Json
+  status      ActionStatus @default(pending)
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  session     VoiceSession @relation(fields: [sessionId], references: [id])
+
+  @@index([sessionId])
+}
+
+model AuditEvent {
+  id              String   @id @default(uuid())
+  sessionId       String
+  eventType       String
+  actor           String
+  decision        String
+  intent          String?
+  details         Json
+  createdAt       DateTime @default(now())
+
+  session         VoiceSession @relation(fields: [sessionId], references: [id])
+
+  @@index([sessionId])
+  @@index([eventType])
+}

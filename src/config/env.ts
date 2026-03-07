@@ -1,0 +1,40 @@
+import { z } from 'zod';
+import { config } from 'dotenv';
+
+config();
+
+const envSchema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  PORT: z.coerce.number().int().positive().default(3000),
+  HOST: z.string().default('127.0.0.1'),
+  DATABASE_URL: z.string().url().optional().or(z.literal('')).default(''),
+  REDIS_URL: z.string().url().optional().or(z.literal('')).default(''),
+  LOG_LEVEL: z.string().default('info'),
+  APP_WEBHOOK_BASE_URL: z.string().url().default('http://localhost:3000'),
+  VOICE_LOCALE: z.string().default('en-US'),
+  VOICE_GATHER_TIMEOUT: z.coerce.number().int().positive().default(5),
+  VOICE_VOICE_STYLE: z.string().default('alice'),
+  OPERATOR_API_KEY: z.string().default(''),
+  AI_ANALYSIS_TIMEOUT_MS: z.coerce.number().int().positive().default(1500),
+  BANKING_SERVICE_TIMEOUT_MS: z.coerce.number().int().positive().default(1500),
+  OLLAMA_BASE_URL: z.string().url().default('http://127.0.0.1:11434'),
+  OLLAMA_MODEL: z.string().default('llama3:latest'),
+  OPENAI_API_KEY: z.string().optional(),
+  AUDIT_LOG_PATH: z.string().default(''),
+});
+
+const parseEnv = () => {
+  const result = envSchema.safeParse(process.env);
+
+  if (!result.success) {
+    const issues = result.error.issues
+      .map((issue) => `${issue.path.join('.')}: ${issue.message}`)
+      .join('\n');
+    throw new Error(`Invalid environment configuration:\n${issues}`);
+  }
+
+  return result.data;
+};
+
+export type AppConfig = z.infer<typeof envSchema>;
+export const appConfig = parseEnv();
