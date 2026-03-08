@@ -64,6 +64,14 @@ export const clearPendingWriteAction = (key: string): void => {
   sessions.set(key, state);
 };
 
+export const clearSession = (key: string): void => {
+  sessions.delete(key);
+};
+
+export const clearAllSessions = (): void => {
+  sessions.clear();
+};
+
 export const touchSession = (key: string, updates?: Partial<SessionState>): void => {
   const state = getSession(key);
   state.lastActivityAt = new Date().toISOString();

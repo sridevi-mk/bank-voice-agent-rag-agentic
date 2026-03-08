@@ -7,18 +7,54 @@ type OrchestratorDependency = {
   transcript: string;
 };
 
+const extractAccountIdFromTranscript = (transcript: string): string | null => {
+  const normalized = transcript
+    .toLowerCase()
+    .replace(/\ba\s+c\s+c\b/g, 'acc')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const directMatch = normalized.match(/\bacc[-\s]*\d+\b/);
+  if (directMatch) {
+    const compact = directMatch[0].replace(/\s+/g, '').toLowerCase();
+    return compact.startsWith('acc') ? compact.replace(/^acc-?/i, 'acc-') : compact;
+  }
+
+  const withLabel = normalized.match(/\b(?:account|account number|account no|acc|acct)\s*(?:number|no|:|is|:)?\s*(\d{3,})\b/);
+  if (withLabel?.[1]) {
+    return `acc-${withLabel[1]}`;
+  }
+
+  return null;
+};
+
 const fallbackResult = (transcript: string): IntentResult => {
   const text = transcript.toLowerCase();
+  const accountIdMatch = extractAccountIdFromTranscript(text);
+  const cardIdMatch = text.match(/\bcard-\d{3}\b/);
+  const amountMatch = text.match(/(?:^|\s)(\d+(?:\.\d{1,2})?)(?=\s|$)/);
+  const amountParsed = amountMatch ? Number(amountMatch[1]) : null;
+  const beneficiaryMatch = text.match(/(?:to|for)\s+([a-z][a-z0-9\-\s]{1,30}?)(?:\s+(?:from|for|as|$)|\.|$)/);
 
   if (text.includes('balance')) {
     return {
       intent: 'get_balance',
       confidence: 0.78,
-      slots: { account_id: null, beneficiary: null, amount: null, currency: null, days: null, count: null, card_id: null, issue_type: null, topic: null },
+      slots: {
+        account_id: accountIdMatch?.[0] ?? null,
+        beneficiary: null,
+        amount: null,
+        currency: null,
+        days: null,
+        count: null,
+        card_id: null,
+        issue_type: null,
+        topic: null,
+      },
       missing_slots: [],
       risk_hint: { requires_confirmation: false, requires_challenge: false, reason: '' },
       next_action: 'execute_read',
-      reply_for_user: 'I can check your balance. Which account do you want to check?',
+      reply_for_user: accountIdMatch ? 'I can help with your balance request.' : 'I can check your balance. Which account do you want to check?',
     };
   }
 
@@ -26,11 +62,21 @@ const fallbackResult = (transcript: string): IntentResult => {
     return {
       intent: 'get_recent_transactions',
       confidence: 0.74,
-      slots: { account_id: null, beneficiary: null, amount: null, currency: null, days: null, count: null, card_id: null, issue_type: null, topic: null },
-      missing_slots: ['account_id'],
+      slots: {
+        account_id: accountIdMatch?.[0] ?? null,
+        beneficiary: null,
+        amount: null,
+        currency: null,
+        days: null,
+        count: null,
+        card_id: null,
+        issue_type: null,
+        topic: null,
+      },
+      missing_slots: accountIdMatch ? [] : ['account_id'],
       risk_hint: { requires_confirmation: false, requires_challenge: false, reason: '' },
       next_action: 'ask_clarify',
-      reply_for_user: 'I can help with recent transactions. Which account should I check?',
+      reply_for_user: accountIdMatch ? 'I will check recent transactions for that account.' : 'I can help with recent transactions. Which account should I check?',
     };
   }
 
@@ -38,11 +84,28 @@ const fallbackResult = (transcript: string): IntentResult => {
     return {
       intent: 'transfer_funds',
       confidence: 0.86,
-      slots: { account_id: null, beneficiary: null, amount: null, currency: 'USD', days: null, count: null, card_id: null, issue_type: null, topic: null },
-      missing_slots: ['amount', 'beneficiary', 'account_id'],
+      slots: {
+        account_id: accountIdMatch?.[0] ?? null,
+        beneficiary: beneficiaryMatch?.[1]?.trim() || null,
+        amount: amountParsed && amountParsed > 0 ? amountParsed : null,
+        currency: 'USD',
+        days: null,
+        count: null,
+        card_id: null,
+        issue_type: null,
+        topic: null,
+      },
+      missing_slots: [
+        ...(!amountParsed || amountParsed <= 0 ? ['amount'] : []),
+        ...(beneficiaryMatch?.[1] ? [] : ['beneficiary']),
+        ...(!accountIdMatch ? ['account_id'] : []),
+      ],
       risk_hint: { requires_confirmation: true, requires_challenge: true, reason: 'Write action' },
       next_action: 'ask_clarify',
-      reply_for_user: 'I can prepare a transfer in mock mode. What amount and beneficiary should I use?',
+      reply_for_user:
+        accountIdMatch && beneficiaryMatch?.[1] && amountParsed && amountParsed > 0
+          ? 'I have your transfer details. Please confirm to proceed.'
+          : 'I can prepare a transfer. What amount and beneficiary should I use?',
     };
   }
 
@@ -50,11 +113,21 @@ const fallbackResult = (transcript: string): IntentResult => {
     return {
       intent: 'block_card',
       confidence: 0.85,
-      slots: { account_id: null, beneficiary: null, amount: null, currency: null, days: null, count: null, card_id: null, issue_type: null, topic: null },
-      missing_slots: ['card_id'],
+      slots: {
+        account_id: null,
+        beneficiary: null,
+        amount: null,
+        currency: null,
+        days: null,
+        count: null,
+        card_id: cardIdMatch?.[0] ?? null,
+        issue_type: null,
+        topic: null,
+      },
+      missing_slots: cardIdMatch ? [] : ['card_id'],
       risk_hint: { requires_confirmation: true, requires_challenge: false, reason: 'Write action' },
       next_action: 'ask_clarify',
-      reply_for_user: 'I can help block a card. Which card should I block?',
+      reply_for_user: cardIdMatch ? 'I can help block that card. Please confirm.' : 'I can help block a card. Which card should I block?',
     };
   }
 
@@ -357,6 +430,11 @@ export const analyzeVoiceRequest = async ({ transcript }: OrchestratorDependency
       next_action: 'ask_clarify',
       reply_for_user: 'I did not get that. Please say it again.',
     };
+  }
+
+  const localFallback = fallbackResult(normalized);
+  if (localFallback.intent !== 'unknown' && localFallback.confidence >= 0.7) {
+    return localFallback;
   }
 
   try {

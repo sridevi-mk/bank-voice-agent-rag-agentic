@@ -1,97 +1,57 @@
-// Prisma schema for bank voice agent MVP foundation
-
 generator client {
   provider = "prisma-client-js"
 }
 
 datasource db {
-  provider = "postgresql"
+  provider = "sqlite"
   url      = env("DATABASE_URL")
 }
 
-enum IntentName {
-  get_balance
-  get_recent_transactions
-  card_status
-  transfer_funds
-  block_card
-  fraud_help
-  support
+model BankAccount {
+  id        String          @id
+  name      String
+  balance   Float           @default(0)
+  currency  String          @default("USD")
+  isActive  Boolean         @default(true)
+  createdAt DateTime        @default(now())
+  updatedAt DateTime        @updatedAt
+
+  cards        BankCard[]
+  transactions BankTransaction[]
 }
 
-enum ActionStatus {
-  pending
-  confirmed
-  rejected
-  blocked
-  failed
-  completed
+model BankCard {
+  id        String     @id
+  accountId String
+  account   BankAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  status    String     @default("active")
+  nickname  String
+  last4     String
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
 }
 
-enum RiskLevel {
-  low
-  medium
-  high
+model BankTransaction {
+  id           String      @id @default(cuid())
+  accountId    String
+  account      BankAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  type         String
+  amount       Float
+  currency     String
+  counterparty String
+  notes        String
+  status       String      @default("completed")
+  occurredAt   DateTime    @default(now())
+
+  @@index([accountId, occurredAt])
 }
 
-model User {
-  id         String   @id @default(uuid())
-  phone      String   @unique
-  name       String?
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
-
-  sessions   VoiceSession[]
-  intents    VoiceIntent[]
-  audits     AuditEvent[]
-}
-
-model VoiceSession {
-  id                 String   @id @default(uuid())
-  userId             String
-  callerId           String
-  state              String
-  riskLevel          RiskLevel @default(low)
-  pendingIntent      String?
-  createdAt          DateTime @default(now())
-  updatedAt          DateTime @updatedAt
-  endedAt            DateTime?
-
-  user               User     @relation(fields: [userId], references: [id])
-
-  intents            VoiceIntent[]
-  audits             AuditEvent[]
-
-  @@index([userId])
-}
-
-model VoiceIntent {
-  id          String      @id @default(uuid())
-  sessionId   String
-  intent      IntentName
-  confidence  Float
-  payloadJson Json
-  status      ActionStatus @default(pending)
-  createdAt   DateTime    @default(now())
-  updatedAt   DateTime    @updatedAt
-
-  session     VoiceSession @relation(fields: [sessionId], references: [id])
-
-  @@index([sessionId])
-}
-
-model AuditEvent {
-  id              String   @id @default(uuid())
-  sessionId       String
-  eventType       String
-  actor           String
-  decision        String
-  intent          String?
-  details         Json
-  createdAt       DateTime @default(now())
-
-  session         VoiceSession @relation(fields: [sessionId], references: [id])
-
-  @@index([sessionId])
-  @@index([eventType])
+model ChatTurn {
+  id        String    @id @default(cuid())
+  sessionId String
+  intent    String
+  transcript String
+  reply     String
+  role      String
+  createdAt DateTime  @default(now())
 }

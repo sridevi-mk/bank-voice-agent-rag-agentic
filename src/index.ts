@@ -26,8 +26,8 @@ const start = async () => {
       port: appConfig.PORT,
       host: appConfig.HOST,
     });
-    const displayHost = appConfig.HOST === '0.0.0.0' ? 'localhost' : appConfig.HOST;
-    const displayUrl = `http://${displayHost}:${appConfig.PORT}`;
+    const displayHost = appConfig.HOST === '0.0.0.0' ? '127.0.0.1' : appConfig.HOST;
+    const displayUrl = `http://${displayHost}:${appConfig.PORT}/web`;
 
     logger.info(
       {

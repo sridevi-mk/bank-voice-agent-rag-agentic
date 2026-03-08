@@ -1,7 +1,11 @@
 import { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { appConfig } from '../config/env.js';
 import { logger } from '../logger.js';
+import { prisma } from '../services/banking/dbClient.js';
+import { resetDemoData } from '../data/demoData.js';
 import {
+  clearAllSessions,
+  clearSession,
   listHighRiskSessions,
   listSessions,
 } from '../state/sessionState.js';
@@ -131,14 +135,14 @@ export const registerOperatorRoutes: FastifyPluginAsync = async (app) => {
   app.get(
     '/ops/sessions',
     { preValidation: ensureAuthorized },
-    async (request, reply) => {
+    async (request, _reply) => {
       const limit = resolveLimit((request.query as { limit?: string }).limit);
       const sessions = listSessions()
         .sort((a, b) => (b.state.lastActivityAt || '').localeCompare(a.state.lastActivityAt || ''))
         .slice(0, limit)
         .map(({ sessionKey, state }) => buildSummaryFromState(sessionKey, state));
 
-      reply.header('Content-Type', 'application/json');
+      _reply.header('Content-Type', 'application/json');
       return {
         total: sessions.length,
         sessions,
@@ -159,4 +163,54 @@ export const registerOperatorRoutes: FastifyPluginAsync = async (app) => {
   );
 
   app.get('/ops/ping', { preValidation: ensureAuthorized }, async () => ({ ok: true, operatorView: true }));
+
+  app.post(
+    '/ops/reset-demo-data',
+    { preValidation: ensureAuthorized },
+    async (request, _reply) => {
+      try {
+        await resetDemoData(prisma);
+
+        logger.info({ path: request.url }, 'ops_reset_demo_data_success');
+
+        _reply.header('Content-Type', 'application/json');
+        return {
+          ok: true,
+          message: 'Demo data reset to default seed values.',
+        };
+      } catch (error) {
+        logger.error({ err: error as Error, path: request.url }, 'ops_reset_demo_data_failed');
+        return _reply.code(500).send({
+          ok: false,
+          error: 'internal_server_error',
+          message: 'Failed to reset demo data.',
+        });
+      }
+    },
+  );
+
+  app.post(
+    '/ops/clear-session',
+    { preValidation: ensureAuthorized },
+    async (request, _reply) => {
+      const body = (request.body as { sessionKey?: string }) || {};
+      const sessionKey = typeof body.sessionKey === 'string' ? body.sessionKey.trim() : '';
+
+      if (!sessionKey) {
+        clearAllSessions();
+        logger.info({ path: request.url }, 'ops_clear_all_sessions');
+        return {
+          ok: true,
+          message: 'All in-memory sessions cleared.',
+        };
+      }
+
+      clearSession(sessionKey);
+      logger.info({ path: request.url, sessionKey }, 'ops_clear_session');
+      return {
+        ok: true,
+        message: `Session ${sessionKey} cleared.`,
+      };
+    },
+  );
 };

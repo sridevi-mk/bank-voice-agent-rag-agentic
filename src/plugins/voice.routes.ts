@@ -25,6 +25,7 @@ import {
 import { appConfig } from '../config/env.js';
 import { FastifyPluginAsync } from 'fastify';
 import { randomUUID } from 'node:crypto';
+import { OpenAI } from 'openai';
 
 type TwilioInboundBody = {
   SpeechResult?: string;
@@ -101,13 +102,52 @@ const sanitizeAgentReply = (value: string): string => {
   return trimmed;
 };
 
+const normalizeAccountId = (value: string | null | undefined): string | null => {
+  if (!value) {
+    return null;
+  }
+
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  const compact = trimmed.toLowerCase().replace(/\s+/g, '');
+  const normalized = compact.startsWith('acc') ? compact.replace(/^acc-?/i, 'acc-') : compact;
+
+  return /^\d{3,}$/.test(compact) ? `acc-${compact}` : /^\d+$/.test(compact) ? `acc-${compact}` : normalized;
+};
+
+const extractAccountIdFromTranscript = (transcript: string): string | null => {
+  const normalized = transcript
+    .toLowerCase()
+    .replace(/\ba\s+c\s+c\b/g, 'acc')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const directMatch = normalized.match(/\bacc[-\s]*\d+\b/);
+  if (directMatch) {
+    return normalizeAccountId(directMatch[0]);
+  }
+
+  const withLabel = normalized.match(
+    /\b(?:account|account number|account no|acc|acct)\s*(?:number|no|:|is|:)?\s*(\d{3,})\b/,
+  );
+
+  if (withLabel?.[1]) {
+    return `acc-${withLabel[1]}`;
+  }
+
+  return null;
+};
+
 const enrichKnownSlots = (transcript: string, analysis: IntentResult): void => {
   const text = transcript.toLowerCase();
 
   if (!analysis.slots.account_id) {
-    const accountMatch = text.match(/\bacc-\d{3}\b/);
+    const accountMatch = extractAccountIdFromTranscript(text);
     if (accountMatch) {
-      analysis.slots.account_id = accountMatch[0];
+      analysis.slots.account_id = accountMatch;
     }
   }
 
@@ -157,6 +197,166 @@ const challengePrompt = (intent: string, attempts: number, maxAttempts: number):
   const suffix = remaining === 1 ? '' : 's';
 
   return `This is a high-risk ${noun} and requires challenge verification. Please say: confirm code 8392. You have ${remaining} attempt${suffix} left.`;
+};
+
+const buildDateTimeAnswer = (): string => {
+  const now = new Date();
+  const date = new Intl.DateTimeFormat('en-US', {
+    weekday: 'long',
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+  }).format(now);
+  const time = new Intl.DateTimeFormat('en-US', {
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  }).format(now);
+  return `Today's date is ${date}, and the current time is ${time}.`;
+};
+
+const extractGeneralKnowledgeAnswer = (transcript: string): string | null => {
+  const normalized = transcript.toLowerCase();
+  if (normalized.includes('current date') || normalized.includes('today') && normalized.includes('date')) {
+    return buildDateTimeAnswer();
+  }
+
+  if (normalized.includes('current time') || normalized.includes('what time') || normalized.includes('time now')) {
+    return buildDateTimeAnswer();
+  }
+
+  if (
+    normalized.includes('day') &&
+    (normalized.includes('today') || normalized.includes('tomorrow') || normalized.includes('yesterday'))
+  ) {
+    return buildDateTimeAnswer();
+  }
+
+  return null;
+};
+
+const isLikelyKnowledgeQuery = (transcript: string): boolean => {
+  const normalized = transcript.toLowerCase();
+  const keywords = [
+    'what',
+    'who',
+    'how',
+    'where',
+    'when',
+    'which',
+    'why',
+    'define',
+    'meaning',
+    'capital',
+    'history',
+    'explain',
+    'weather',
+    'currency',
+    'capital of',
+    'population',
+    'language',
+    'current',
+  ];
+
+  return keywords.some((keyword) => normalized.includes(keyword));
+};
+
+const isInvestmentAdviceQuery = (transcript: string): boolean => {
+  const normalized = transcript.toLowerCase();
+  const patterns = [
+    'investment',
+    'invest',
+    'stock',
+    'stocks',
+    'crypto',
+    'trading',
+    'portfolio',
+    'mutual',
+    'etf',
+    'bond',
+    'bonds',
+    'fund',
+    'funds',
+    'market',
+    'advisor',
+    'advice',
+    'recommend',
+    'should i',
+    'should we',
+    'how to buy',
+  ];
+
+  return patterns.some((pattern) => normalized.includes(pattern));
+};
+
+const answerGeneralKnowledge = async (transcript: string): Promise<string | null> => {
+  const localAnswer = extractGeneralKnowledgeAnswer(transcript);
+  if (localAnswer) {
+    return localAnswer;
+  }
+
+  if (!appConfig.OLLAMA_BASE_URL && !appConfig.OPENAI_API_KEY) {
+    return null;
+  }
+
+  if (!isLikelyKnowledgeQuery(transcript)) {
+    return null;
+  }
+
+  if (appConfig.OPENAI_API_KEY) {
+    try {
+      const client = new OpenAI({ apiKey: appConfig.OPENAI_API_KEY });
+      const response = await client.chat.completions.create({
+        model: 'gpt-4o-mini',
+        temperature: 0,
+        max_tokens: 128,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You are a concise general knowledge assistant. Answer clearly in one to three short sentences. Do not provide financial transaction actions.',
+          },
+          { role: 'user', content: `Answer this question: ${transcript}` },
+        ],
+      });
+
+      const content = response.choices[0]?.message?.content?.trim();
+      if (content) {
+        return content;
+      }
+    } catch (_error) {
+      // Continue to Ollama fallback if OpenAI fails in local/test environments.
+    }
+  }
+
+  try {
+    const response = await fetch(`${appConfig.OLLAMA_BASE_URL}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: appConfig.OLLAMA_MODEL,
+        stream: false,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You are a concise general knowledge assistant. Answer clearly in one to three short sentences. Do not provide banking transaction actions.',
+          },
+          { role: 'user', content: `Answer this question: ${transcript}` },
+        ],
+      }),
+    });
+
+    if (!response.ok) {
+      return null;
+    }
+
+    const payload = (await response.json()) as { message?: { content?: string }; response?: string };
+    const content = (payload.message?.content || payload.response || '').trim();
+    return content || null;
+  } catch (_error) {
+    return null;
+  }
 };
 
 type TurnAudit = Omit<Parameters<typeof logAuditEvent>[0], 'sessionId'>;
@@ -484,7 +684,7 @@ const handleWriteConfirmation = async (
 
       clearPendingWriteAction(sessionKey);
       return {
-        speakText: `Transfer mock completed. ${toMoney(result.amount, result.currency)} sent to ${result.beneficiary}. Reference ${result.transactionId}.`,
+        speakText: `Transfer completed. ${toMoney(result.amount, result.currency)} sent to ${result.beneficiary}. Reference ${result.transactionId}.`,
         continueConversation: true,
       };
     }
@@ -575,32 +775,50 @@ const runReadAction = async (
   turnId: string,
 ): Promise<ResponsePlan> => {
   if (analysis.intent === 'get_balance') {
-    const accountId = analysis.slots.account_id?.trim();
-    const balance = await withTimeout(
-      () => bankingService.getBalance({ accountId: accountId ?? '' }),
-      {
-        timeoutMs: appConfig.BANKING_SERVICE_TIMEOUT_MS,
-        operation: 'get_balance',
-      },
-    );
-    emitAudit(sessionKey, {
-      eventType: AUDIT_EVENT.ACTION_EXECUTED,
-      actor: 'system',
-      outcome: AUDIT_OUTCOME.SUCCESS,
-      intent: resolveAuditIntent(analysis.intent),
-      decision: AUDIT_DECISION.BALANCE_QUERY,
-      details: { accountId, currency: balance.currency },
-    }, turnId);
-    return {
-      speakText: `Account ${balance.accountName}, available balance is ${toMoney(balance.available, balance.currency)} as of ${new Date(
-        balance.asOf,
-      ).toLocaleTimeString('en-US')}.`,
-      continueConversation: true,
-    };
+    const accountId = normalizeAccountId(analysis.slots.account_id);
+    try {
+      const balance = await withTimeout(
+        () => bankingService.getBalance({ accountId: accountId ?? '' }),
+        {
+          timeoutMs: appConfig.BANKING_SERVICE_TIMEOUT_MS,
+          operation: 'get_balance',
+        },
+      );
+      emitAudit(sessionKey, {
+        eventType: AUDIT_EVENT.ACTION_EXECUTED,
+        actor: 'system',
+        outcome: AUDIT_OUTCOME.SUCCESS,
+        intent: resolveAuditIntent(analysis.intent),
+        decision: AUDIT_DECISION.BALANCE_QUERY,
+        details: { accountId, currency: balance.currency },
+      }, turnId);
+      return {
+        speakText: `Account ${balance.accountName}, available balance is ${toMoney(balance.available, balance.currency)} as of ${new Date(
+          balance.asOf,
+        ).toLocaleTimeString('en-US')}.`,
+        continueConversation: true,
+      };
+    } catch (error) {
+      if (error instanceof BankingServiceError) {
+        if (error.code === 'ACCOUNT_NOT_FOUND') {
+          return {
+            speakText: 'Invalid account number. Please provide a valid account id.',
+            continueConversation: true,
+          };
+        }
+
+        return {
+          speakText: `Unable to fetch balance. ${error.message}`,
+          continueConversation: true,
+        };
+      }
+
+      throw error;
+    }
   }
 
   if (analysis.intent === 'get_recent_transactions') {
-    const accountId = analysis.slots.account_id?.trim() ?? '';
+    const accountId = normalizeAccountId(analysis.slots.account_id) ?? '';
     const days = analysis.slots.days ?? undefined;
     const count = analysis.slots.count ?? 5;
 
@@ -687,6 +905,10 @@ const runReadAction = async (
   };
 };
 
+const isNonBankingIntent = (intent: IntentResult['intent']): boolean => {
+  return intent === 'unknown' || intent === 'clarify';
+};
+
 const routeIntent = async (
   analysis: IntentResult,
   sessionKey: string,
@@ -694,37 +916,55 @@ const routeIntent = async (
   transcript: string,
 ): Promise<ResponsePlan> => {
   enrichKnownSlots(transcript, analysis);
-  if (analysis.intent === 'get_balance' && analysis.slots.account_id && analysis.missing_slots.length === 0) {
-    analysis.next_action = 'execute_read';
-  }
+  const resolvedMissing = missingForIntent(analysis);
+  analysis.missing_slots = resolvedMissing;
 
-  if (
-    analysis.intent === 'get_recent_transactions' &&
-    analysis.slots.account_id &&
-    analysis.missing_slots.length === 0
-  ) {
-    analysis.next_action = 'execute_read';
-  }
-
-  if (analysis.intent === 'card_status' && analysis.slots.card_id && analysis.missing_slots.length === 0) {
-    analysis.next_action = 'execute_read';
-  }
-
-  if (
-    analysis.intent === 'transfer_funds' &&
-    analysis.slots.account_id &&
-    analysis.slots.beneficiary &&
-    analysis.slots.amount &&
-    analysis.missing_slots.length === 0
-  ) {
-    analysis.next_action = 'execute_write';
-  }
-
-  if (analysis.intent === 'block_card' && analysis.slots.card_id && analysis.missing_slots.length === 0) {
-    analysis.next_action = 'execute_write';
+  if (resolvedMissing.length === 0) {
+    if (analysis.intent === 'get_balance' || analysis.intent === 'get_recent_transactions' || analysis.intent === 'card_status') {
+      analysis.next_action = 'execute_read';
+    }
+    if (analysis.intent === 'transfer_funds' || analysis.intent === 'block_card') {
+      analysis.next_action = 'execute_write';
+    }
+  } else {
+    analysis.next_action = 'ask_clarify';
   }
 
   if (analysis.next_action === 'ask_clarify') {
+    if (isNonBankingIntent(analysis.intent)) {
+      if (isInvestmentAdviceQuery(transcript)) {
+        emitAudit(sessionKey, {
+          eventType: AUDIT_EVENT.ACTION_REJECTED,
+          actor: 'system',
+          outcome: AUDIT_OUTCOME.FAILED,
+          intent: resolveAuditIntent(analysis.intent),
+          decision: AUDIT_DECISION.UNSUPPORTED,
+          details: { blockedCategory: 'investment_advice_guardrail', transcript },
+        }, turnId);
+        return {
+          speakText:
+            'I can only assist with banking account and card operations. I cannot provide investment advice.',
+          continueConversation: true,
+        };
+      }
+
+      const knowledgeAnswer = await answerGeneralKnowledge(transcript);
+      if (knowledgeAnswer) {
+        emitAudit(sessionKey, {
+          eventType: AUDIT_EVENT.ACTION_EXECUTED,
+          actor: 'system',
+          outcome: AUDIT_OUTCOME.SUCCESS,
+          intent: resolveAuditIntent(analysis.intent),
+          decision: AUDIT_DECISION.SUPPORT_RESPONSE,
+          details: { topic: 'general_knowledge', transcript },
+        }, turnId);
+        return {
+          speakText: knowledgeAnswer,
+          continueConversation: true,
+        };
+      }
+    }
+
     emitAudit(sessionKey, {
       eventType: AUDIT_EVENT.ACTION_PENDING,
       actor: 'system',
@@ -740,6 +980,39 @@ const routeIntent = async (
   }
 
   if (analysis.next_action === 'fallback' || analysis.next_action === 'unsupported') {
+    if (isInvestmentAdviceQuery(transcript)) {
+      emitAudit(sessionKey, {
+        eventType: AUDIT_EVENT.ACTION_REJECTED,
+        actor: 'system',
+        outcome: AUDIT_OUTCOME.FAILED,
+        intent: resolveAuditIntent(analysis.intent),
+        decision: AUDIT_DECISION.UNSUPPORTED,
+        details: { blockedCategory: 'investment_advice_guardrail', transcript },
+      }, turnId);
+
+      return {
+        speakText:
+          'I can only assist with banking account and card operations. I cannot provide investment advice.',
+        continueConversation: true,
+      };
+    }
+
+    const knowledgeAnswer = await answerGeneralKnowledge(transcript);
+    if (knowledgeAnswer) {
+      emitAudit(sessionKey, {
+        eventType: AUDIT_EVENT.ACTION_EXECUTED,
+        actor: 'system',
+        outcome: AUDIT_OUTCOME.SUCCESS,
+        intent: resolveAuditIntent(analysis.intent),
+        decision: AUDIT_DECISION.SUPPORT_RESPONSE,
+        details: { topic: 'general_knowledge', transcript },
+      }, turnId);
+      return {
+        speakText: knowledgeAnswer,
+        continueConversation: true,
+      };
+    }
+
     emitAudit(sessionKey, {
       eventType: AUDIT_EVENT.ACTION_REJECTED,
       actor: 'system',

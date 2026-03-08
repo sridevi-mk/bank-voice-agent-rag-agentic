@@ -48,12 +48,8 @@ export function buildApp(): FastifyInstance {
     },
   );
 
-  app.get('/', async () => {
-    return {
-      status: 'ok',
-      service: 'bank-voice-agent',
-      timestamp: new Date().toISOString(),
-    };
+  app.get('/', async (_request, reply) => {
+    return reply.redirect('/web', 302);
   });
 
   app.get('/health', async () => {

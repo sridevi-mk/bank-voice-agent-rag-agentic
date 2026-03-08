@@ -60,7 +60,7 @@ export type TransferInput = {
 
 export type TransferResult = {
   transactionId: string;
-  status: 'mock_completed';
+  status: 'completed' | 'mock_completed';
   sourceAccountId: string;
   beneficiary: string;
   amount: number;

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { config } from 'dotenv';
+import { isAbsolute, resolve } from 'node:path';
 
 config();
 
@@ -7,7 +8,38 @@ const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(3000),
   HOST: z.string().default('127.0.0.1'),
-  DATABASE_URL: z.string().url().optional().or(z.literal('')).default(''),
+  DATABASE_URL: z
+    .string()
+    .default('file:./data/bank_voice_agent.db')
+    .transform((value) => {
+      const trimmed = value.trim();
+      if (!trimmed.startsWith('file:')) {
+        return trimmed;
+      }
+
+      const filePath = trimmed.slice('file:'.length);
+      if (!filePath) {
+        return trimmed;
+      }
+
+      if (isAbsolute(filePath) || filePath.startsWith('/')) {
+        return trimmed;
+      }
+
+      return `file:${resolve(process.cwd(), filePath)}`;
+    })
+    .refine((value) => value.length > 0, { message: 'Must provide DATABASE_URL' })
+    .superRefine((value, ctx) => {
+      const isSqlite = value.startsWith('file:');
+      const isPostgres = value.startsWith('postgres://') || value.startsWith('postgresql://');
+
+      if (!isSqlite && !isPostgres) {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'DATABASE_URL must start with postgresql://, postgresql:// or file:',
+        });
+      }
+    }),
   REDIS_URL: z.string().url().optional().or(z.literal('')).default(''),
   LOG_LEVEL: z.string().default('info'),
   APP_WEBHOOK_BASE_URL: z.string().url().default('http://localhost:3000'),
