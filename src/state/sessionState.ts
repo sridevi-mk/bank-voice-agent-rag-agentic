@@ -23,7 +23,23 @@ export type PendingWriteAction =
 
 export type SessionState = {
   pendingWrite?: PendingWriteAction;
+  pendingClarification?: {
+    intent: 'get_balance' | 'get_recent_transactions' | 'card_status' | 'transfer_funds' | 'block_card';
+    slots: {
+      account_id: string | null;
+      beneficiary: string | null;
+      amount: number | null;
+      card_id: string | null;
+      currency: string | null;
+    };
+    missingSlots: string[];
+    lastPrompt: string;
+  };
   recentRiskedWrites?: number;
+  lastRiskedWriteAt?: string;
+  lastWriteIntent?: 'transfer_funds' | 'block_card';
+  lastWriteAmount?: number;
+  lastWriteBeneficiary?: string;
   lastActivityAt?: string;
   lastIntent?: string;
 };
@@ -64,6 +80,28 @@ export const clearPendingWriteAction = (key: string): void => {
   sessions.set(key, state);
 };
 
+export const setPendingClarification = (
+  key: string,
+  value: SessionState['pendingClarification'],
+): void => {
+  const state = getSession(key);
+  state.pendingClarification = value;
+  state.lastActivityAt = new Date().toISOString();
+  sessions.set(key, state);
+};
+
+export const getPendingClarification = (key: string): SessionState['pendingClarification'] | undefined => {
+  const state = getSession(key);
+  return state.pendingClarification;
+};
+
+export const clearPendingClarification = (key: string): void => {
+  const state = getSession(key);
+  delete state.pendingClarification;
+  state.lastActivityAt = new Date().toISOString();
+  sessions.set(key, state);
+};
+
 export const clearSession = (key: string): void => {
   sessions.delete(key);
 };
@@ -83,6 +121,22 @@ export const touchSession = (key: string, updates?: Partial<SessionState>): void
 
     if (updates.recentRiskedWrites !== undefined) {
       state.recentRiskedWrites = updates.recentRiskedWrites;
+    }
+
+    if (updates.lastRiskedWriteAt !== undefined) {
+      state.lastRiskedWriteAt = updates.lastRiskedWriteAt;
+    }
+
+    if (updates.lastWriteIntent !== undefined) {
+      state.lastWriteIntent = updates.lastWriteIntent;
+    }
+
+    if (updates.lastWriteAmount !== undefined) {
+      state.lastWriteAmount = updates.lastWriteAmount;
+    }
+
+    if (updates.lastWriteBeneficiary !== undefined) {
+      state.lastWriteBeneficiary = updates.lastWriteBeneficiary;
     }
   }
 

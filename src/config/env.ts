@@ -52,6 +52,9 @@ const envSchema = z.object({
   OLLAMA_BASE_URL: z.string().url().default('http://127.0.0.1:11434'),
   OLLAMA_MODEL: z.string().default('llama3:latest'),
   OPENAI_API_KEY: z.string().optional(),
+  RAG_ENABLED: z.coerce.boolean().default(true),
+  RAG_TOP_K: z.coerce.number().int().positive().default(3),
+  RAG_MIN_SCORE: z.coerce.number().min(0).max(1).default(0.22),
   AUDIT_LOG_PATH: z.string().default(''),
 });
 

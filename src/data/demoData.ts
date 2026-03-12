@@ -66,9 +66,9 @@ export const seedDemoData = async (prisma: DemoDataReadWriteClient): Promise<voi
   await ensureSqliteSchema(prisma);
 
   const accOne = await prisma.bankAccount.upsert({
-    where: { id: 'acc-001' },
+    where: { id: '001' },
     create: {
-      id: 'acc-001',
+      id: '001',
       name: 'Primary Checking',
       balance: 2450.75,
       currency: 'USD',
@@ -83,9 +83,9 @@ export const seedDemoData = async (prisma: DemoDataReadWriteClient): Promise<voi
   });
 
   const accTwo = await prisma.bankAccount.upsert({
-    where: { id: 'acc-002' },
+    where: { id: '002' },
     create: {
-      id: 'acc-002',
+      id: '002',
       name: 'Savings Account',
       balance: 5200,
       currency: 'USD',

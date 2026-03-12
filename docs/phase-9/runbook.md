@@ -1,30 +1,61 @@
-# Phase 9 Runbook
+# Phase 9 Runbook — Deploy Readiness
 
-## Quick start (local)
-1. Install dependencies: `npm ci`
-2. Build: `npm run build`
-3. Run: `npm start`
-4. Verify:
-   - `GET /` returns service status payload.
-   - `GET /health` returns service health payload.
-   - `GET /ops/ping` returns `{ ok: true, operatorView: true }`.
-   - Logs include `service_ready` event on successful startup.
+## 1) Local deterministic run (repo)
 
-## Docker start
-1. Build image: `docker compose build`
-2. Start: `docker compose up`
-3. Verify:
-   - `curl http://localhost:3000/`
-   - `curl http://localhost:3000/health`
-   - `curl http://localhost:3000/ops/ping`
-   - `docker compose ps` shows service health as healthy.
+```powershell
+npm install
+npm run build
+npm run db:seed
+npm start
+```
 
-## Environment
-- Base variables come from `.env.example`.
-- For containers, set:
-  - `HOST=0.0.0.0`
-  - `APP_WEBHOOK_BASE_URL=http://localhost:3000`
+Verify:
 
-## Rollback
-- Stop services: `docker compose down`
-- Rebuild with latest code and redeploy.
+```powershell
+curl http://127.0.0.1:3000/health
+curl -X POST http://127.0.0.1:3000/text/turn `
+  -H "Content-Type: application/x-www-form-urlencoded" `
+  --data "text=check balance for account 001&sessionId=local"
+curl http://127.0.0.1:3000/ops/ping
+```
+
+Expected:
+
+- `health` returns HTTP 200 with JSON `{ status: "ok", ... }`.
+- `text/turn` returns JSON with `"ok": true`.
+- `ops/ping` returns `{ "ok": true, "operatorView": true }`.
+
+## 2) Docker local run
+
+```powershell
+docker compose up --build
+```
+
+Then validate:
+
+```powershell
+curl http://127.0.0.1:3000/health
+```
+
+Stop:
+
+```powershell
+docker compose down
+```
+
+## 3) CI gate
+
+The GitHub Action (`.github/workflows/ci.yml`) runs:
+
+- lint
+- typecheck
+- build
+- smoke test (`/health`, `/text/turn`, `/ops/ping`)
+
+CI must pass before merge.
+
+## 4) Rollback
+
+- Stop deployment (container/service).
+- Revert code/image to previous known-good build.
+- Keep `data`/audit artifacts persistent and restore backup if needed.

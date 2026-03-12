@@ -16,10 +16,15 @@
 - Provides single-command local runtime for the service.
 - Maps `3000:3000`.
 - Sets host/runtime env defaults for Docker (`HOST=0.0.0.0`).
+- Mounts `./data` for state persistence and `./audit.log` for audit append logs.
 
 ### 3) CI pipeline (`.github/workflows/ci.yml`)
 - Runs on push to `main` and pull requests.
 - Performs lint, type-check, and build steps.
+- Runs an automated smoke check against `/health`, `/text/turn`, and `/ops/ping`.
 
-### 4) Ignore policy (`.dockerignore`)
+### 4) Runbook (`docs/phase-9/runbook.md`)
+- Provides deterministic local verification steps for service and operator endpoints.
+
+### 5) Ignore policy (`.dockerignore`)
 - Keeps image context minimal and avoids copying host artifacts like `node_modules`.

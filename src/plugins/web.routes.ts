@@ -112,11 +112,13 @@ const WEB_APP_HTML = `<!doctype html>
               <section class="rounded-xl border border-slate-700/50 bg-slate-950/60 p-4">
                 <h3 class="mb-2 text-sm font-semibold text-white">Quick prompts</h3>
                 <div id="quickChips" class="flex flex-wrap gap-2">
-                  <button class="chip rounded-full border border-emerald-400/50 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-100 hover:bg-emerald-500/20">check balance for account 001</button>
-                  <button class="chip rounded-full border border-emerald-400/50 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-100 hover:bg-emerald-500/20">show transactions for account 001</button>
-                  <button class="chip rounded-full border border-emerald-400/50 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-100 hover:bg-emerald-500/20">transfer 100 to Alice from 001</button>
+                  <button class="chip rounded-full border border-emerald-400/50 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-100 hover:bg-emerald-500/20">Check balance for account 001</button>
+                  <button class="chip rounded-full border border-emerald-400/50 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-100 hover:bg-emerald-500/20">Show transactions for account 001</button>
+                  <button class="chip rounded-full border border-emerald-400/50 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-100 hover:bg-emerald-500/20">Transfer 100 from account 001 to Alice</button>
                   <button class="chip rounded-full border border-emerald-400/50 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-100 hover:bg-emerald-500/20">block card card-001</button>
                   <button class="chip rounded-full border border-emerald-400/50 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-100 hover:bg-emerald-500/20">help</button>
+                  <button class="chip rounded-full border border-indigo-300/50 bg-indigo-500/10 px-3 py-1 text-xs text-indigo-100 hover:bg-indigo-500/20">RAG: from the unstructured onboarding notes, what KYC documents are required?</button>
+                  <button class="chip rounded-full border border-indigo-300/50 bg-indigo-500/10 px-3 py-1 text-xs text-indigo-100 hover:bg-indigo-500/20">RAG: from the account setup PDF, what is the overdraft fee policy?</button>
                 </div>
               </section>
               <section class="rounded-xl border border-slate-700/50 bg-slate-950/60 p-4">
@@ -323,6 +325,21 @@ const WEB_APP_HTML = `<!doctype html>
         return extractSay(xmlText);
       };
 
+      const sendToText = async (transcript) => {
+        const response = await fetch('/text/turn', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: transcript,
+            sessionId: sessionId,
+            CallSid: callSid,
+            From: from,
+          }),
+        });
+        const json = await response.json();
+        return sanitize(json?.reply || 'No readable response.');
+      };
+
       const sendSpeechTranscript = async (transcript, includeStatus = true) => {
         const text = sanitize(transcript);
         if (!text || text === lastSentTranscript || isSending) {
@@ -335,7 +352,7 @@ const WEB_APP_HTML = `<!doctype html>
           if (includeStatus) {
             setStatus('You said: ' + text);
           }
-          const reply = await sendToVoice(text);
+          const reply = selectedMode === 'text' ? await sendToText(text) : await sendToVoice(text);
           addLine('agent', reply);
           if (includeStatus) {
             setStatus('Response received. Tap Start listening for next action.');
@@ -638,3 +655,4 @@ export const registerWebRoutes: FastifyPluginAsync = async (app) => {
     return WEB_APP_HTML;
   });
 };
+

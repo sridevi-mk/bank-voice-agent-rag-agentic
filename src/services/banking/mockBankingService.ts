@@ -14,13 +14,13 @@ import {
 const seedData = {
   accounts: [
     {
-      id: 'acc-001',
+      id: '001',
       name: 'Primary Checking',
       balance: 2450.75,
       currency: 'USD',
     },
     {
-      id: 'acc-002',
+      id: '002',
       name: 'Savings Account',
       balance: 5200.0,
       currency: 'USD',
@@ -29,14 +29,14 @@ const seedData = {
   cards: [
     {
       id: 'card-001',
-      accountId: 'acc-001',
+      accountId: '001',
       status: 'active' as const,
       nickname: 'main card',
       last4: '1122',
     },
     {
       id: 'card-002',
-      accountId: 'acc-001',
+      accountId: '001',
       status: 'blocked' as const,
       nickname: 'travel card',
       last4: '3344',
@@ -45,7 +45,7 @@ const seedData = {
   transactions: [
     {
       id: 'txn-001',
-      accountId: 'acc-001',
+      accountId: '001',
       type: 'debit',
       amount: 25.0,
       currency: 'USD',
@@ -55,7 +55,7 @@ const seedData = {
     },
     {
       id: 'txn-002',
-      accountId: 'acc-001',
+      accountId: '001',
       type: 'credit',
       amount: 500.0,
       currency: 'USD',

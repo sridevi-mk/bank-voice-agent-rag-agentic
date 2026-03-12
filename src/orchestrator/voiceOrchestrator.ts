@@ -1,6 +1,7 @@
 import { OpenAI } from 'openai';
 import { appConfig } from '../config/env.js';
 import { orchestrationPrompt } from './prompts/system.js';
+import { extractAccountId } from './accountParser.js';
 import { IntentResult, intentSchema } from './schemas/intent.js';
 
 type OrchestratorDependency = {
@@ -8,24 +9,7 @@ type OrchestratorDependency = {
 };
 
 const extractAccountIdFromTranscript = (transcript: string): string | null => {
-  const normalized = transcript
-    .toLowerCase()
-    .replace(/\ba\s+c\s+c\b/g, 'acc')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  const directMatch = normalized.match(/\bacc[-\s]*\d+\b/);
-  if (directMatch) {
-    const compact = directMatch[0].replace(/\s+/g, '').toLowerCase();
-    return compact.startsWith('acc') ? compact.replace(/^acc-?/i, 'acc-') : compact;
-  }
-
-  const withLabel = normalized.match(/\b(?:account|account number|account no|acc|acct)\s*(?:number|no|:|is|:)?\s*(\d{3,})\b/);
-  if (withLabel?.[1]) {
-    return `acc-${withLabel[1]}`;
-  }
-
-  return null;
+  return extractAccountId(transcript);
 };
 
 const fallbackResult = (transcript: string): IntentResult => {
@@ -41,7 +25,7 @@ const fallbackResult = (transcript: string): IntentResult => {
       intent: 'get_balance',
       confidence: 0.78,
       slots: {
-        account_id: accountIdMatch?.[0] ?? null,
+      account_id: accountIdMatch,
         beneficiary: null,
         amount: null,
         currency: null,
@@ -63,7 +47,7 @@ const fallbackResult = (transcript: string): IntentResult => {
       intent: 'get_recent_transactions',
       confidence: 0.74,
       slots: {
-        account_id: accountIdMatch?.[0] ?? null,
+        account_id: accountIdMatch,
         beneficiary: null,
         amount: null,
         currency: null,
@@ -85,7 +69,7 @@ const fallbackResult = (transcript: string): IntentResult => {
       intent: 'transfer_funds',
       confidence: 0.86,
       slots: {
-        account_id: accountIdMatch?.[0] ?? null,
+      account_id: accountIdMatch,
         beneficiary: beneficiaryMatch?.[1]?.trim() || null,
         amount: amountParsed && amountParsed > 0 ? amountParsed : null,
         currency: 'USD',

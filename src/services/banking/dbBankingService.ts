@@ -24,6 +24,51 @@ const toTxType = (value: string): 'debit' | 'credit' => (value === 'CREDIT' ? 'c
 
 const mapCardStatus = (value: string): CardRecord['status'] => (value === 'blocked' ? 'blocked' : 'active');
 
+const normalizeAccountLookupCandidates = (value: string): string[] => {
+  const raw = value.trim();
+  const compact = raw.replace(/\s+/g, '');
+  const normalized = compact.toLowerCase();
+  if (!normalized) {
+    return [];
+  }
+
+  const candidates = new Set<string>();
+  candidates.add(compact);
+  candidates.add(compact.toUpperCase());
+  candidates.add(normalized);
+
+  if (/^acc-?\d+$/.test(normalized)) {
+    const stripped = normalized.replace(/^acc-?/, '');
+    candidates.add(stripped);
+    candidates.add(stripped.toUpperCase());
+  } else if (/^\d+$/.test(normalized)) {
+    candidates.add(`acc-${normalized}`);
+    candidates.add(`acc-${normalized.toUpperCase()}`);
+  }
+
+  return Array.from(candidates).filter((candidate) => candidate.length > 0);
+};
+
+const findAccountByLegacyAwareId = async (
+  candidates: string[],
+): Promise<Awaited<ReturnType<typeof prisma.bankAccount.findUnique>>> => {
+  for (const candidate of candidates) {
+    if (!candidate) {
+      continue;
+    }
+
+    const account = await prisma.bankAccount.findUnique({
+      where: { id: candidate },
+    });
+
+    if (account) {
+      return account;
+    }
+  }
+
+  return null;
+};
+
 export class DbBankingService implements BankingService {
   async getBalance(input: { accountId: string }): Promise<BalanceResult> {
     const normalizedAccountId = input.accountId?.trim();
@@ -31,9 +76,8 @@ export class DbBankingService implements BankingService {
       throw new BankingServiceError('INVALID_INPUT', 'Account id is required');
     }
 
-    const account = await prisma.bankAccount.findUnique({
-      where: { id: normalizedAccountId },
-    });
+    const candidates = normalizeAccountLookupCandidates(normalizedAccountId);
+    const account = await findAccountByLegacyAwareId(candidates);
 
     if (!account) {
       throw new BankingServiceError('ACCOUNT_NOT_FOUND', 'Account id not found');
@@ -54,9 +98,8 @@ export class DbBankingService implements BankingService {
       throw new BankingServiceError('INVALID_INPUT', 'Account id is required');
     }
 
-    const account = await prisma.bankAccount.findUnique({
-      where: { id: normalizedAccountId },
-    });
+    const candidates = normalizeAccountLookupCandidates(normalizedAccountId);
+    const account = await findAccountByLegacyAwareId(candidates);
     if (!account) {
       throw new BankingServiceError('ACCOUNT_NOT_FOUND', 'Account not found');
     }
@@ -130,9 +173,17 @@ export class DbBankingService implements BankingService {
 
     const normalizedCurrency = mapCurrency(requestedCurrency);
     const transaction = await prisma.$transaction(async (client) => {
-      const account = await client.bankAccount.findUnique({
-        where: { id: sourceAccountId },
-      });
+      const candidates = normalizeAccountLookupCandidates(sourceAccountId);
+      let account = null;
+      for (const candidate of candidates) {
+        account = await client.bankAccount.findUnique({
+          where: { id: candidate },
+        });
+        if (account) {
+          break;
+        }
+      }
+
       if (!account) {
         throw new BankingServiceError('ACCOUNT_NOT_FOUND', 'Source account not found');
       }
@@ -146,13 +197,13 @@ export class DbBankingService implements BankingService {
       }
 
       await client.bankAccount.update({
-        where: { id: sourceAccountId },
+        where: { id: account.id },
         data: { balance: { decrement: amount } },
       });
 
       return client.bankTransaction.create({
       data: {
-        accountId: sourceAccountId,
+        accountId: account.id,
         type: 'DEBIT',
         amount,
         currency: normalizedCurrency,

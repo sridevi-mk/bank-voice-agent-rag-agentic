@@ -1,0 +1,60 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /MediaBox [0 0 612 792] /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 980 >>
+stream
+BT
+/F1 20 Tf
+50 720 Td
+(KYC and setup documents) Tj
+0 -32 Td
+(For account setup, required KYC documents are:) Tj
+0 -24 Td
+(- Government-issued photo ID) Tj
+0 -20 Td
+(- Utility bill or bank statement for address proof) Tj
+0 -20 Td
+(- Signed customer declaration) Tj
+0 -20 Td
+(- Tax ID letter for non-resident applicants) Tj
+0 -48 Td
+(Overdraft fee policy) Tj
+0 -32 Td
+(Overdraft is allowed up to $50 for eligible accounts.) Tj
+0 -24 Td
+(Standard fee is $34 per incident, capped at 2 per billing cycle.) Tj
+0 -20 Td
+(Repeat overdrafts may trigger temporary spend restrictions and fraud review.) Tj
+0 -20 Td
+(When protection is enabled, standard fees are reduced as configured by policy.) Tj
+ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+6 0 obj
+<< /Type /XObject >>
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000010 00000 n 
+0000000079 00000 n 
+0000000173 00000 n 
+0000000270 00000 n 
+0000001190 00000 n 
+0000001270 00000 n 
+trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+1340
+%%EOF

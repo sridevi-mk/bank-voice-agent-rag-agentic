@@ -80,7 +80,7 @@ npm run db:seed
 ```
 
 `db:seed` creates missing SQLite tables and inserts deterministic sample data:
-- `acc-001`, `acc-002` accounts
+- `001`, `002` accounts
 - `card-001`, `card-002` cards
 - sample transaction rows used by the transaction flow
 
@@ -122,6 +122,9 @@ Expected output:
 - `GET /ops/sessions` – operator session view
 - `GET /ops/high-risk-actions` – current pending/high-risk write actions
 
+- `GET /ops/metrics` - aggregate request metrics
+- `POST /ops/metrics/reset` - reset request metrics
+
 ## Test it quickly (from terminal)
 
 1. Start inbound flow (Twiml greeting):
@@ -133,7 +136,7 @@ curl -i -X POST http://127.0.0.1:3000/voice/inbound
 2. Send a text turn:
 
 ```powershell
-curl -i -X POST "http://127.0.0.1:3000/voice/turn" -H "Content-Type: application/x-www-form-urlencoded" -d "SpeechResult=check balance for account acc-001&CallSid=TEST123&From=%2B10000000000"
+curl -i -X POST "http://127.0.0.1:3000/voice/turn" -H "Content-Type: application/x-www-form-urlencoded" -d "SpeechResult=check balance for account 001&CallSid=TEST123&From=%2B10000000000"
 ```
 
 3. Open browser web demo:
@@ -147,19 +150,19 @@ Use **Start listening** (browser mic) or fallback text input.
 ## Sample test data (SQLite bank)
 
 - Accounts:
-  - `acc-001` (Primary Checking)
-  - `acc-002` (Savings Account)
+  - `001` (Primary Checking)
+  - `002` (Savings Account)
 - Cards:
   - `card-001` (active, last4 `1122`)
   - `card-002` (blocked, last4 `3344`)
 - Transactions:
-  - seeded for `acc-001` (2 items), `acc-002` (1 item)
+  - seeded for `001` (2 items), `002` (1 item)
 
 Try these phrases:
 
-- `check balance for account acc-001`
-- `show transactions for account acc-001`
-- `transfer 100 to Alice from acc-001`
+- `check balance for account 001`
+- `show transactions for account 001`
+- `transfer 100 to Alice from 001`
 - `block card card-001`
 - `help`
 
@@ -187,6 +190,8 @@ Or via compose:
 ```powershell
 docker compose up --build
 ```
+
+Deployment readiness and smoke verification details are in `docs/phase-9/runbook.md`.
 
 ## Notes
 

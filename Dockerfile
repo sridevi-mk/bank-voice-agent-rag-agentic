@@ -6,6 +6,7 @@ COPY package*.json ./
 RUN npm ci
 
 COPY tsconfig.json ./
+COPY data ./data
 COPY src ./src
 COPY .env.example ./.env.example
 

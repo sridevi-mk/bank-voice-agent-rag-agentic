@@ -1,6 +1,7 @@
-import { writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { writeFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
+import { createHash } from 'node:crypto';
 import { logger } from '../../logger.js';
 import { appConfig } from '../../config/env.js';
 
@@ -166,16 +167,334 @@ type AuditEventInput = {
   details?: Record<string, unknown>;
 };
 
+type AuditEventRecord = {
+  eventId: string;
+  eventVersion: number;
+  createdAt: string;
+  sessionId: string;
+  eventType: AuditEventType;
+  actor: AuditActor;
+  outcome: AuditOutcome;
+  intent?: AuditIntent;
+  decision?: AuditDecision | string;
+  turnId?: string;
+  details?: Record<string, unknown>;
+  sequence: number;
+  previousEventHash: string | null;
+  eventHash: string;
+};
+
+type AuditLogState = {
+  initialized: boolean;
+  sequence: number;
+  previousEventHash: string | null;
+};
+
+const ZERO_HASH = '000000000000000000000000000000000000000000000000000000000000000000';
+const auditState: AuditLogState = {
+  initialized: false,
+  sequence: 0,
+  previousEventHash: null,
+};
+
+const normalizePath = (value?: string): string | null => {
+  if (!value) {
+    return null;
+  }
+
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+};
+
+const canonicalize = (value: unknown): string => {
+  if (value === null || value === undefined) {
+    return 'null';
+  }
+
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return JSON.stringify(value);
+  }
+
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalize(item)).join(',')}]`;
+  }
+
+  if (typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, item]) => `${JSON.stringify(key)}:${canonicalize(item)}`);
+
+    return `{${entries.join(',')}}`;
+  }
+
+  return JSON.stringify(String(value));
+};
+
+const removeUndefined = (value: unknown): unknown => {
+  if (value === undefined) {
+    return undefined;
+  }
+
+  if (value === null) {
+    return null;
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((entry) => {
+      const clean = removeUndefined(entry);
+      return clean === undefined ? null : clean;
+    });
+  }
+
+  if (typeof value === 'object') {
+    const cleaned: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      const clean = removeUndefined(item);
+      if (clean !== undefined) {
+        cleaned[key] = clean;
+      }
+    }
+
+    return cleaned;
+  }
+
+  return value;
+};
+
+const hashValue = (value: string): string => createHash('sha256').update(value).digest('hex');
+
+const extractLastAuditRecord = (path: string): AuditEventRecord | null => {
+  if (!existsSync(path)) {
+    return null;
+  }
+
+  const raw = readFileSync(path, 'utf8');
+  if (!raw.trim()) {
+    return null;
+  }
+
+  const lines = raw.trim().split(/\r?\n/);
+  const lastLine = lines.at(-1);
+  if (!lastLine) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(lastLine) as AuditEventRecord;
+  } catch (error) {
+    logger.warn(
+      { err: (error as Error).message, path },
+      'audit_invalid_log_last_line',
+    );
+    return null;
+  }
+};
+
+const initializeAuditState = (): void => {
+  if (auditState.initialized) {
+    return;
+  }
+
+  auditState.initialized = true;
+  const path = normalizePath(appConfig.AUDIT_LOG_PATH);
+  if (!path) {
+    return;
+  }
+
+  const targetDir = dirname(path);
+  if (!existsSync(targetDir)) {
+    return;
+  }
+
+  const lastRecord = extractLastAuditRecord(path);
+  if (!lastRecord) {
+    return;
+  }
+
+  if (typeof lastRecord.sequence === 'number' && lastRecord.sequence >= 0) {
+    auditState.sequence = lastRecord.sequence;
+  }
+
+  if (typeof lastRecord.eventHash === 'string' && lastRecord.eventHash.length === 64) {
+    auditState.previousEventHash = lastRecord.eventHash;
+  } else {
+    auditState.previousEventHash = ZERO_HASH;
+  }
+};
+
+const redactAccountId = (value: string): string => value.replace(/\bacc-?\d+\b/gi, '[redacted-account]');
+
+const auditEntryHashInput = (
+  event: Omit<AuditEventRecord, 'eventHash' | 'previousEventHash'> & { previousEventHash: string | null },
+  normalizeUndefinedValues = true,
+) => {
+  const baseEvent = normalizeUndefinedValues ? removeUndefined(event) : event;
+  const normalizedEvent =
+    baseEvent && typeof baseEvent === 'object' && !Array.isArray(baseEvent)
+      ? (baseEvent as Record<string, unknown>)
+      : {};
+
+  return canonicalize({
+    ...normalizedEvent,
+    previousEventHash: event.previousEventHash ?? null,
+  });
+};
+
 const sanitizeTranscript = (value?: string): string => {
   if (!value) {
     return '';
   }
 
-  return value
-    .replace(/\b\d{3}-\d{2}-\d{4}\b/g, '[redacted-ssn]')
-    .replace(/\+\d[\d -]{8,}\d/g, '[redacted-phone]')
-    .replace(/\b\d{16}\b/g, '[redacted-card]')
-    .trim();
+  return redactAccountId(
+    value
+      .replace(/\b\d{3}-\d{2}-\d{4}\b/g, '[redacted-ssn]')
+      .replace(/\+\d[\d -]{8,}\d/g, '[redacted-phone]')
+      .replace(/\b\d{16}\b/g, '[redacted-card]')
+      .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[redacted-email]')
+      .trim(),
+  );
+};
+
+export const verifyAuditTrail = (path?: string): { valid: boolean; details: { total: number; lastSequence: number } } => {
+  const targetPath = normalizePath(path ?? appConfig.AUDIT_LOG_PATH);
+  if (!targetPath) {
+    return { valid: true, details: { total: 0, lastSequence: 0 } };
+  }
+
+  if (!existsSync(targetPath)) {
+    return { valid: true, details: { total: 0, lastSequence: 0 } };
+  }
+
+  const raw = readFileSync(targetPath, 'utf8');
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  let prev: string | null = null;
+  let expectedSequence: number | null = null;
+  let count = 0;
+  let lastSequence = -1;
+
+  for (const line of lines) {
+    let parsed: AuditEventRecord;
+    try {
+      parsed = JSON.parse(line) as AuditEventRecord;
+    } catch {
+      const safeSequence = expectedSequence === null ? -1 : expectedSequence - 1;
+      return { valid: false, details: { total: count, lastSequence: safeSequence } };
+    }
+
+    const recordForHash = {
+      eventId: parsed.eventId,
+      eventVersion: parsed.eventVersion,
+      createdAt: parsed.createdAt,
+      sessionId: parsed.sessionId,
+      eventType: parsed.eventType,
+      actor: parsed.actor,
+      outcome: parsed.outcome,
+      intent: parsed.intent,
+      decision: parsed.decision,
+      turnId: parsed.turnId,
+      details: parsed.details,
+      sequence: parsed.sequence,
+    };
+
+    const payload = auditEntryHashInput({
+      ...recordForHash,
+      previousEventHash: parsed.previousEventHash ?? null,
+    });
+    const computedHash = hashValue(payload);
+    const legacyHash = hashValue(
+      auditEntryHashInput(
+        {
+          ...recordForHash,
+          previousEventHash: parsed.previousEventHash ?? null,
+        },
+        false,
+      ),
+    );
+    const hashMatches = parsed.eventHash === computedHash || parsed.eventHash === legacyHash;
+
+    if (!hashMatches) {
+      const safeSequence = expectedSequence === null ? -1 : expectedSequence - 1;
+      return { valid: false, details: { total: count, lastSequence: safeSequence } };
+    }
+
+    const sequence = parsed.sequence;
+    if (typeof sequence !== 'number' || !Number.isInteger(sequence)) {
+      const safeSequence = expectedSequence === null ? -1 : expectedSequence - 1;
+      return { valid: false, details: { total: count, lastSequence: safeSequence } };
+    }
+
+    if (expectedSequence === null) {
+      expectedSequence = sequence;
+    } else if (sequence !== expectedSequence) {
+      const safeSequence = expectedSequence === null ? -1 : expectedSequence - 1;
+      return { valid: false, details: { total: count, lastSequence: safeSequence } };
+    }
+
+    if (prev !== null && parsed.previousEventHash !== prev) {
+      const safeSequence = expectedSequence === null ? -1 : expectedSequence - 1;
+      return { valid: false, details: { total: count, lastSequence: safeSequence } };
+    }
+
+    prev = parsed.eventHash;
+    count += 1;
+    expectedSequence += 1;
+    lastSequence = sequence;
+  }
+
+  return { valid: true, details: { total: count, lastSequence: lastSequence } };
+};
+
+const appendAuditEntry = (entry: Omit<AuditEventRecord, 'eventHash'>): AuditEventRecord => {
+  const path = normalizePath(appConfig.AUDIT_LOG_PATH);
+  if (!path) {
+    return {
+      ...entry,
+      eventHash: '',
+      previousEventHash: null,
+    };
+  }
+
+  const eventHash = hashValue(auditEntryHashInput({ ...entry }));
+  const fullEvent: AuditEventRecord = {
+    ...entry,
+    eventHash,
+    previousEventHash: entry.previousEventHash,
+  };
+
+  const targetDir = dirname(path);
+  if (!existsSync(targetDir)) {
+    mkdirSync(targetDir, { recursive: true });
+  }
+
+  writeFileSync(path, `${JSON.stringify(fullEvent)}\n`, { flag: 'a' });
+  return fullEvent;
+};
+
+export const readAuditTrail = (path?: string): AuditEventRecord[] => {
+  const targetPath = normalizePath(path ?? appConfig.AUDIT_LOG_PATH);
+  if (!targetPath || !existsSync(targetPath)) {
+    return [];
+  }
+
+  const raw = readFileSync(targetPath, 'utf8');
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  return lines
+    .map((line) => {
+      try {
+        return JSON.parse(line) as AuditEventRecord;
+      } catch {
+        return null;
+      }
+    })
+    .filter((item): item is AuditEventRecord => item !== null);
 };
 
 const sanitizeValue = (value: unknown): unknown => {
@@ -209,26 +528,29 @@ const normalizeDetails = (details?: Record<string, unknown>): Record<string, unk
 
 export const logAuditEvent = (event: AuditEventInput): void => {
   try {
+    initializeAuditState();
+    const path = normalizePath(appConfig.AUDIT_LOG_PATH);
+    const nextSequence = path ? auditState.sequence + 1 : 0;
+
     const safeEvent = {
       ...event,
       eventId: randomUUID(),
       eventVersion: 1,
       createdAt: new Date().toISOString(),
+      sequence: path ? nextSequence : 0,
+      previousEventHash: path ? (auditState.previousEventHash ?? ZERO_HASH) : null,
       details: normalizeDetails(event.details),
     };
 
     logger.info({ audit_event: safeEvent }, 'audit_event');
 
-    if (!appConfig.AUDIT_LOG_PATH) {
+    if (!path) {
       return;
     }
 
-    const targetDir = dirname(appConfig.AUDIT_LOG_PATH);
-    if (!existsSync(targetDir)) {
-      mkdirSync(targetDir, { recursive: true });
-    }
-
-    writeFileSync(appConfig.AUDIT_LOG_PATH, `${JSON.stringify(safeEvent)}\n`, { flag: 'a' });
+    const appended = appendAuditEntry(safeEvent);
+    auditState.sequence = appended.sequence;
+    auditState.previousEventHash = appended.eventHash;
   } catch (error) {
     logger.warn(
       { err: (error as Error).message, sessionId: event.sessionId },

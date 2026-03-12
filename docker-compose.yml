@@ -9,13 +9,20 @@ services:
     environment:
       - HOST=0.0.0.0
       - APP_WEBHOOK_BASE_URL=http://localhost:3000
+      - DATABASE_URL=file:./data/bank_voice_agent.db
       - PORT=3000
       - NODE_ENV=production
       - LOG_LEVEL=info
+      - AUDIT_LOG_PATH=/app/audit.log
     volumes:
+      - ./data:/app/data
       - ./audit.log:/app/audit.log
     healthcheck:
-      test: ['CMD', 'node', '-e', "const http=require('http'); const req=http.request({hostname:'127.0.0.1',port:3000,path:'/health',method:'GET'},(res)=>process.exit(res.statusCode===200?0:1)); req.on('error',()=>process.exit(1)); req.end();"]
+      test:
+        - CMD
+        - node
+        - -e
+        - const http=require('http');const req=http.request({hostname:'127.0.0.1',port:3000,path:'/health',method:'GET'},res=>process.exit(res.statusCode===200?0:1));req.on('error',()=>process.exit(1));req.end();
       interval: 30s
       timeout: 5s
       retries: 3

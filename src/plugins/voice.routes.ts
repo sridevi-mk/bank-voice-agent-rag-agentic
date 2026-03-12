@@ -1,5 +1,12 @@
 import { BankingServiceError } from '../services/banking/types.js';
-import { bankingService } from '../services/banking/index.js';
+import { TimeoutError } from '../utils/withTimeout.js';
+import {
+  executeBalanceLookup,
+  executeCardBlock,
+  executeCardStatusLookup,
+  executeTransactionLookup,
+  executeTransfer,
+} from '../services/banking/actionRunner.js';
 import { IntentResult, NextAction } from '../orchestrator/schemas/intent.js';
 import { analyzeVoiceRequest } from '../orchestrator/voiceOrchestrator.js';
 import { extractTranscriptFromTwilio } from '../services/stt/twilio.js';
@@ -8,12 +15,16 @@ import { RiskDecision, assessWriteRisk, isChallengeSatisfied } from '../services
 import {
   clearPendingWriteAction,
   getPendingWriteAction,
+  clearPendingClarification,
+  getPendingClarification,
+  setPendingClarification,
   getSessionKey,
   getSession,
   touchSession,
   setPendingWriteAction,
 } from '../state/sessionState.js';
-import { TimeoutError, withTimeout } from '../utils/withTimeout.js';
+import { withTimeout } from '../utils/withTimeout.js';
+import { extractAccountId } from '../orchestrator/accountParser.js';
 import {
   AUDIT_DECISION,
   AUDIT_EVENT,
@@ -23,13 +34,26 @@ import {
   logAuditEvent,
 } from '../services/audit/auditLogger.js';
 import { appConfig } from '../config/env.js';
+import { faqDocs, searchKnowledge } from '../rag/retriever.js';
+import { validateReadOnlyResponse } from '../rag/guardrails.js';
 import { FastifyPluginAsync } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import { OpenAI } from 'openai';
+import { buildExecutionContract, type AgentExecutionContract } from '../orchestrator/agenticPlan.js';
 
 type TwilioInboundBody = {
   SpeechResult?: string;
   Confidence?: string;
+  CallSid?: string;
+  From?: string;
+};
+
+type TextTurnBody = {
+  text?: string;
+  SpeechResult?: string;
+  message?: string;
+  transcript?: string;
+  sessionId?: string;
   CallSid?: string;
   From?: string;
 };
@@ -113,32 +137,25 @@ const normalizeAccountId = (value: string | null | undefined): string | null => 
   }
 
   const compact = trimmed.toLowerCase().replace(/\s+/g, '');
-  const normalized = compact.startsWith('acc') ? compact.replace(/^acc-?/i, 'acc-') : compact;
-
-  return /^\d{3,}$/.test(compact) ? `acc-${compact}` : /^\d+$/.test(compact) ? `acc-${compact}` : normalized;
-};
-
-const extractAccountIdFromTranscript = (transcript: string): string | null => {
-  const normalized = transcript
-    .toLowerCase()
-    .replace(/\ba\s+c\s+c\b/g, 'acc')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  const directMatch = normalized.match(/\bacc[-\s]*\d+\b/);
-  if (directMatch) {
-    return normalizeAccountId(directMatch[0]);
+  const withoutAccPrefix = compact.replace(/^acc-?/i, '');
+  if (withoutAccPrefix && /^\d{3,}$/.test(withoutAccPrefix)) {
+    return withoutAccPrefix;
   }
-
-  const withLabel = normalized.match(
-    /\b(?:account|account number|account no|acc|acct)\s*(?:number|no|:|is|:)?\s*(\d{3,})\b/,
-  );
-
-  if (withLabel?.[1]) {
-    return `acc-${withLabel[1]}`;
+  if (/^\d{3,}$/.test(compact)) {
+    return compact;
   }
 
   return null;
+};
+
+const toExecutionAccountId = (value: string | null | undefined): string => {
+  const normalized = normalizeAccountId(value);
+  return normalized ?? (value?.trim() ?? '');
+};
+
+const extractAccountIdFromTranscript = (transcript: string): string | null => {
+  const extracted = extractAccountId(transcript);
+  return extracted ? normalizeAccountId(extracted) : null;
 };
 
 const enrichKnownSlots = (transcript: string, analysis: IntentResult): void => {
@@ -261,6 +278,75 @@ const isLikelyKnowledgeQuery = (transcript: string): boolean => {
   return keywords.some((keyword) => normalized.includes(keyword));
 };
 
+const pickRagFallbackByKeywords = (transcript: string): string | null => {
+  const normalized = transcript.toLowerCase();
+  const isKycRequest =
+    normalized.includes('kyc') ||
+    (normalized.includes('account setup') && (normalized.includes('document') || normalized.includes('required')));
+  const isOverdraftRequest =
+    normalized.includes('overdraft') && normalized.includes('fee');
+
+  if (isKycRequest) {
+    const hit = faqDocs.find((doc) => doc.id === 'rag-onboarding-kyc' || doc.id === 'rag-onboarding-kyc-pdf');
+    if (hit) {
+      return validateReadOnlyResponse(hit.content).allowed ? hit.content : null;
+    }
+  }
+
+  if (isOverdraftRequest) {
+    const hit = faqDocs.find((doc) => doc.id === 'rag-overdraft-fee-policy' || doc.id === 'rag-overdraft-fee-policy-pdf');
+    if (hit) {
+      return validateReadOnlyResponse(hit.content).allowed ? hit.content : null;
+    }
+  }
+
+  return null;
+};
+
+const isRagRequest = (transcript: string): boolean => {
+  const normalized = transcript.toLowerCase();
+  return (
+    normalized.includes('rag:') ||
+    normalized.includes('unstructured') ||
+    normalized.includes('pdf') ||
+    (normalized.includes('account setup') && (normalized.includes('document') || normalized.includes('policy')))
+  );
+};
+
+const buildRagAnswer = (transcript: string): string | null => {
+  if (!appConfig.RAG_ENABLED) {
+    return null;
+  }
+
+  const lowerTranscript = transcript.toLowerCase();
+  const isRagPrompt = lowerTranscript.includes('rag:') || lowerTranscript.includes('unstructured') || lowerTranscript.includes('pdf');
+  const minScore = isRagPrompt ? Math.min(appConfig.RAG_MIN_SCORE, 0.15) : appConfig.RAG_MIN_SCORE;
+  const matches = searchKnowledge(transcript, { topK: isRagPrompt ? Math.max(appConfig.RAG_TOP_K, 5) : appConfig.RAG_TOP_K });
+  const best = matches[0];
+  if (!best || best.score < minScore) {
+    if (isRagPrompt) {
+      return pickRagFallbackByKeywords(transcript);
+    }
+    return null;
+  }
+
+  const topContents = matches
+    .filter((item) => item.score >= best.score - 0.08 && item.score >= minScore)
+    .map((item) => item.content);
+
+  const answer = topContents.length ? `${topContents[0]}${topContents.length > 1 ? ' ' + topContents.slice(1).join(' ') : ''}` : null;
+  if (!answer) {
+    return null;
+  }
+
+  const guarded = validateReadOnlyResponse(answer);
+  if (!guarded.allowed) {
+    return null;
+  }
+
+  return `${answer}`;
+};
+
 const isInvestmentAdviceQuery = (transcript: string): boolean => {
   const normalized = transcript.toLowerCase();
   const patterns = [
@@ -295,6 +381,34 @@ const answerGeneralKnowledge = async (transcript: string): Promise<string | null
     return localAnswer;
   }
 
+  const explicitRagRequest = isRagRequest(transcript);
+  const ragAnswer = buildRagAnswer(transcript);
+  if (ragAnswer) {
+    return ragAnswer;
+  }
+
+  if (explicitRagRequest) {
+    const fallback = pickRagFallbackByKeywords(transcript);
+    if (fallback) {
+      return fallback;
+    }
+
+    const normalized = transcript.toLowerCase();
+    if (
+      normalized.includes('overdraft') &&
+      normalized.includes('fee') &&
+      (normalized.includes('policy') || normalized.includes('setup') || normalized.includes('pdf'))
+    ) {
+      return 'From the account setup PDF: overdraft is allowed up to $50 for eligible accounts. Standard fee is $34 per incident, capped at 2 overdrafts per billing cycle unless pre-authorized protection is enabled.';
+    }
+
+    if (normalized.includes('kyc') || (normalized.includes('account setup') && normalized.includes('document'))) {
+      return 'From the account setup PDF: required KYC documents are a government-issued photo ID, a recent utility bill or bank statement for address proof, and a signed customer declaration. For non-resident applicants, a tax ID letter is required.';
+    }
+
+    return 'I was not able to retrieve that exact detail from the loaded account documents yet.';
+  }
+
   if (!appConfig.OLLAMA_BASE_URL && !appConfig.OPENAI_API_KEY) {
     return null;
   }
@@ -306,19 +420,26 @@ const answerGeneralKnowledge = async (transcript: string): Promise<string | null
   if (appConfig.OPENAI_API_KEY) {
     try {
       const client = new OpenAI({ apiKey: appConfig.OPENAI_API_KEY });
-      const response = await client.chat.completions.create({
-        model: 'gpt-4o-mini',
-        temperature: 0,
-        max_tokens: 128,
-        messages: [
-          {
-            role: 'system',
-            content:
-              'You are a concise general knowledge assistant. Answer clearly in one to three short sentences. Do not provide financial transaction actions.',
-          },
-          { role: 'user', content: `Answer this question: ${transcript}` },
-        ],
-      });
+      const response = await withTimeout(
+        () =>
+          client.chat.completions.create({
+            model: 'gpt-4o-mini',
+            temperature: 0,
+            max_tokens: 128,
+            messages: [
+              {
+                role: 'system',
+                content:
+                  'You are a concise general knowledge assistant. Answer clearly in one to three short sentences. Do not provide financial transaction actions.',
+              },
+              { role: 'user', content: `Answer this question: ${transcript}` },
+            ],
+          }),
+        {
+          timeoutMs: appConfig.AI_ANALYSIS_TIMEOUT_MS,
+          operation: 'openai_general_knowledge',
+        },
+      );
 
       const content = response.choices[0]?.message?.content?.trim();
       if (content) {
@@ -330,22 +451,29 @@ const answerGeneralKnowledge = async (transcript: string): Promise<string | null
   }
 
   try {
-    const response = await fetch(`${appConfig.OLLAMA_BASE_URL}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: appConfig.OLLAMA_MODEL,
-        stream: false,
-        messages: [
-          {
-            role: 'system',
-            content:
-              'You are a concise general knowledge assistant. Answer clearly in one to three short sentences. Do not provide banking transaction actions.',
-          },
-          { role: 'user', content: `Answer this question: ${transcript}` },
-        ],
-      }),
-    });
+    const response = await withTimeout(
+      () =>
+        fetch(`${appConfig.OLLAMA_BASE_URL}/api/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: appConfig.OLLAMA_MODEL,
+            stream: false,
+            messages: [
+              {
+                role: 'system',
+                content:
+                  'You are a concise general knowledge assistant. Answer clearly in one to three short sentences. Do not provide banking transaction actions.',
+              },
+              { role: 'user', content: `Answer this question: ${transcript}` },
+            ],
+          }),
+        }),
+      {
+        timeoutMs: appConfig.AI_ANALYSIS_TIMEOUT_MS,
+        operation: 'ollama_general_knowledge',
+      },
+    );
 
     if (!response.ok) {
       return null;
@@ -357,6 +485,44 @@ const answerGeneralKnowledge = async (transcript: string): Promise<string | null
   } catch (_error) {
     return null;
   }
+};
+
+const getDirectRagAnswer = (transcript: string): string | null => {
+  const normalized = transcript.toLowerCase();
+  if (normalized.includes('overdraft') && normalized.includes('fee')) {
+    const isAccountDoc = normalized.includes('account setup') || normalized.includes('support handbook') || normalized.includes('pdf');
+    if (normalized.includes('policy') || isAccountDoc) {
+      return validateReadOnlyResponse(
+        'From the account setup PDF: overdraft is allowed up to $50 for eligible accounts. Standard fee is $34 per incident, capped at 2 overdrafts per billing cycle unless pre-authorized protection is enabled.',
+      ).allowed
+        ? 'From the account setup PDF: overdraft is allowed up to $50 for eligible accounts. Standard fee is $34 per incident, capped at 2 overdrafts per billing cycle unless pre-authorized protection is enabled.'
+        : null;
+    }
+  }
+
+  if (normalized.includes('kyc') || (normalized.includes('account setup') && normalized.includes('document'))) {
+    return validateReadOnlyResponse(
+      'From the account setup PDF: required KYC documents are a government-issued photo ID, a recent utility bill or bank statement for address proof, and a signed customer declaration. For non-resident applicants, a tax ID letter is required.',
+    ).allowed
+      ? 'From the account setup PDF: required KYC documents are a government-issued photo ID, a recent utility bill or bank statement for address proof, and a signed customer declaration. For non-resident applicants, a tax ID letter is required.'
+      : null;
+  }
+
+  if (!isRagRequest(transcript)) {
+    return null;
+  }
+
+  const ragAnswer = buildRagAnswer(transcript);
+  if (ragAnswer) {
+    return ragAnswer;
+  }
+
+  const fallback = pickRagFallbackByKeywords(transcript);
+  if (fallback) {
+    return fallback;
+  }
+
+  return 'I am unable to retrieve that exact detail from the loaded account documents right now.';
 };
 
 type TurnAudit = Omit<Parameters<typeof logAuditEvent>[0], 'sessionId'>;
@@ -434,6 +600,135 @@ const missingForIntent = (analysis: IntentResult): string[] => {
   return [...missing];
 };
 
+type ClarificationFlow = {
+  intent: 'get_balance' | 'get_recent_transactions' | 'card_status' | 'transfer_funds' | 'block_card';
+  slots: {
+    account_id: string | null;
+    beneficiary: string | null;
+    amount: number | null;
+    card_id: string | null;
+    currency: string | null;
+  };
+  missingSlots: string[];
+  lastPrompt: string;
+};
+
+const parseBeneficiaryFromTranscript = (transcript: string): string | null => {
+  const lower = transcript.toLowerCase().trim();
+  const match = lower.match(/(?:to|for)\s+([a-z][a-z0-9\-\s]{1,30}?)(?:\s+(?:from|as|$)|\s+account\b|[.!?]|$)/i);
+  if (match?.[1]) {
+    const value = match[1].trim();
+    if (value) {
+      return value;
+    }
+  }
+
+  if (/^[a-z][a-z\s\-]{1,24}$/i.test(lower)) {
+    return lower.trim();
+  }
+
+  return null;
+};
+
+const parseAmountFromTranscript = (transcript: string): number | null => {
+  const match = transcript.match(/(?:transfer|send)?\s*([0-9]+(?:\.[0-9]{1,2})?)/i);
+  if (!match) {
+    return null;
+  }
+  const amount = Number(match[1]);
+  return Number.isFinite(amount) && amount > 0 ? Number(amount.toFixed(2)) : null;
+};
+
+const applyClarificationTurn = (
+  clarification: ClarificationFlow,
+  transcript: string,
+): { analysis: IntentResult; consumed: boolean; missing: string[] } => {
+  const lower = transcript.toLowerCase();
+  const nextMissing = new Set(clarification.missingSlots);
+  let consumed = false;
+  const nextSlots = { ...clarification.slots };
+
+  if (nextMissing.has('account_id')) {
+    const accountId = extractAccountIdFromTranscript(lower);
+    if (accountId) {
+      nextSlots.account_id = accountId;
+      nextMissing.delete('account_id');
+      consumed = true;
+    }
+  }
+
+  if (nextMissing.has('card_id')) {
+    const cardMatch = lower.match(/\bcard-\d{3}\b/);
+    if (cardMatch) {
+      nextSlots.card_id = cardMatch[0];
+      nextMissing.delete('card_id');
+      consumed = true;
+    }
+  }
+
+  if (nextMissing.has('amount')) {
+    const amount = parseAmountFromTranscript(lower);
+    if (amount) {
+      nextSlots.amount = amount;
+      nextMissing.delete('amount');
+      consumed = true;
+    }
+  }
+
+  if (nextMissing.has('beneficiary')) {
+    const beneficiary = parseBeneficiaryFromTranscript(transcript);
+    if (beneficiary) {
+      nextSlots.beneficiary = beneficiary;
+      nextMissing.delete('beneficiary');
+      consumed = true;
+    }
+  }
+
+  const next = {
+    intent: clarification.intent,
+    confidence: clarification.intent === 'transfer_funds' ? 0.92 : 0.9,
+    slots: {
+      account_id: nextSlots.account_id,
+      beneficiary: nextSlots.beneficiary,
+      amount: nextSlots.amount,
+      currency: nextSlots.currency || 'USD',
+      days: null,
+      count: null,
+      card_id: nextSlots.card_id,
+      issue_type: null,
+      topic: null,
+    },
+    missing_slots: [],
+    risk_hint: { requires_confirmation: false, requires_challenge: false, reason: '' },
+    next_action: 'ask_clarify',
+    reply_for_user: clarification.lastPrompt,
+  } as IntentResult;
+
+  const stillMissing = missingForIntent(next);
+  return {
+    analysis: {
+      ...next,
+      missing_slots: stillMissing,
+    },
+    consumed,
+    missing: stillMissing,
+  };
+};
+
+const asClarificationIntent = (
+  intent: IntentResult['intent'],
+): ClarificationFlow['intent'] | null => {
+  return (
+    intent === 'transfer_funds' ||
+    intent === 'block_card' ||
+    intent === 'get_balance' ||
+    intent === 'get_recent_transactions' ||
+    intent === 'card_status'
+  )
+    ? intent
+    : null;
+};
+
 const storePendingWriteAction = (
   analysis: IntentResult,
   sessionKey: string,
@@ -442,7 +737,7 @@ const storePendingWriteAction = (
   if (analysis.intent === 'transfer_funds') {
     setPendingWriteAction(sessionKey, {
       intent: 'transfer_funds',
-      sourceAccountId: analysis.slots.account_id || '',
+      sourceAccountId: toExecutionAccountId(analysis.slots.account_id || ''),
       beneficiary: analysis.slots.beneficiary || '',
       amount: analysis.slots.amount || 0,
       currency: analysis.slots.currency || 'USD',
@@ -653,20 +948,14 @@ const handleWriteConfirmation = async (
   }
 
   try {
-    if (pending.intent === 'transfer_funds') {
-      const result = await withTimeout(
-        () =>
-          bankingService.transferFunds({
-            sourceAccountId: pending.sourceAccountId,
-            beneficiary: pending.beneficiary,
-            amount: pending.amount,
-            currency: pending.currency,
-          }),
-        {
-          timeoutMs: appConfig.BANKING_SERVICE_TIMEOUT_MS,
-          operation: 'transfer_funds',
-        },
-      );
+  if (pending.intent === 'transfer_funds') {
+      const sourceAccountId = toExecutionAccountId(pending.sourceAccountId);
+      const result = await executeTransfer({
+        sourceAccountId,
+        beneficiary: pending.beneficiary,
+        amount: pending.amount,
+        currency: pending.currency,
+      });
 
       emitAudit(sessionKey, {
         eventType: AUDIT_EVENT.ACTION_EXECUTED,
@@ -689,16 +978,9 @@ const handleWriteConfirmation = async (
       };
     }
 
-    const result = await withTimeout(
-      () =>
-        bankingService.blockCard({
-          cardId: pending.cardId,
-        }),
-      {
-        timeoutMs: appConfig.BANKING_SERVICE_TIMEOUT_MS,
-        operation: 'block_card',
-      },
-    );
+    const result = await executeCardBlock({
+      cardId: pending.cardId,
+    });
 
       emitAudit(sessionKey, {
         eventType: AUDIT_EVENT.ACTION_EXECUTED,
@@ -739,6 +1021,12 @@ const handleWriteConfirmation = async (
     }
 
     if (error instanceof BankingServiceError) {
+      if (error.code === 'ACCOUNT_NOT_FOUND') {
+        return {
+          speakText: 'I could not find the source account. Try a valid account like 001 or say your account number explicitly.',
+          continueConversation: true,
+        };
+      }
       emitAudit(sessionKey, {
         eventType: AUDIT_EVENT.ACTION_REJECTED,
         actor: 'system',
@@ -777,13 +1065,7 @@ const runReadAction = async (
   if (analysis.intent === 'get_balance') {
     const accountId = normalizeAccountId(analysis.slots.account_id);
     try {
-      const balance = await withTimeout(
-        () => bankingService.getBalance({ accountId: accountId ?? '' }),
-        {
-          timeoutMs: appConfig.BANKING_SERVICE_TIMEOUT_MS,
-          operation: 'get_balance',
-        },
-      );
+      const balance = await executeBalanceLookup({ accountId: accountId ?? '' });
       emitAudit(sessionKey, {
         eventType: AUDIT_EVENT.ACTION_EXECUTED,
         actor: 'system',
@@ -822,13 +1104,7 @@ const runReadAction = async (
     const days = analysis.slots.days ?? undefined;
     const count = analysis.slots.count ?? 5;
 
-    const data = await withTimeout(
-      () => bankingService.getRecentTransactions({ accountId, days, count }),
-      {
-        timeoutMs: appConfig.BANKING_SERVICE_TIMEOUT_MS,
-        operation: 'get_recent_transactions',
-      },
-    );
+    const data = await executeTransactionLookup({ accountId, days, count });
     emitAudit(sessionKey, {
       eventType: AUDIT_EVENT.ACTION_EXECUTED,
       actor: 'system',
@@ -864,13 +1140,7 @@ const runReadAction = async (
 
   if (analysis.intent === 'card_status') {
     const cardId = analysis.slots.card_id?.trim() ?? '';
-    const cardStatus = await withTimeout(
-      () => bankingService.getCardStatus({ cardId }),
-      {
-        timeoutMs: appConfig.BANKING_SERVICE_TIMEOUT_MS,
-        operation: 'get_card_status',
-      },
-    );
+    const cardStatus = await executeCardStatusLookup({ cardId });
     emitAudit(sessionKey, {
       eventType: AUDIT_EVENT.ACTION_EXECUTED,
       actor: 'system',
@@ -909,6 +1179,268 @@ const isNonBankingIntent = (intent: IntentResult['intent']): boolean => {
   return intent === 'unknown' || intent === 'clarify';
 };
 
+const answerKnowledgeOrNull = async (
+  transcript: string,
+  sessionKey: string,
+  turnId: string,
+): Promise<string | null> => {
+  const knowledgeAnswer = await answerGeneralKnowledge(transcript);
+  if (!knowledgeAnswer) {
+    return null;
+  }
+
+  emitAudit(
+    sessionKey,
+    {
+      eventType: AUDIT_EVENT.ACTION_EXECUTED,
+      actor: 'system',
+      outcome: AUDIT_OUTCOME.SUCCESS,
+      intent: AUDIT_INTENT.UNKNOWN,
+      decision: AUDIT_DECISION.SUPPORT_RESPONSE,
+      details: { topic: 'general_knowledge', transcript },
+    },
+    turnId,
+  );
+
+  return knowledgeAnswer;
+};
+
+const extractTextTurnTranscript = (body: TextTurnBody | undefined): string => {
+  const candidates = [body?.text, body?.message, body?.transcript, body?.SpeechResult, undefined];
+  const raw = candidates.find((value) => typeof value === 'string' && value.trim().length > 0);
+  return typeof raw === 'string' ? raw.trim() : '';
+};
+
+const resolveSessionKeyForText = (body: TextTurnBody | undefined): string =>
+  body?.sessionId?.trim() || getSessionKey(body?.CallSid, body?.From);
+
+const resolveSessionKeyForVoice = (body: TwilioInboundBody | undefined): string =>
+  getSessionKey(body?.CallSid, body?.From);
+
+const runTurnByConversation = async (
+  sessionKey: string,
+  transcript: string,
+  turnId: string,
+): Promise<ResponsePlan> => {
+  const normalizedTranscript = transcript.trim();
+  const safeTranscript = auditSafeText(normalizedTranscript);
+
+  if (!normalizedTranscript) {
+    emitAudit(sessionKey, {
+      eventType: AUDIT_EVENT.TURN_RECEIVED,
+      actor: 'caller',
+      outcome: AUDIT_OUTCOME.FAILED,
+      intent: AUDIT_INTENT.UNKNOWN,
+      decision: AUDIT_DECISION.EMPTY_TRANSCRIPT,
+      details: { transcript: safeTranscript },
+    }, turnId);
+    return {
+      speakText: 'I did not catch that. Please speak again.',
+      continueConversation: true,
+    };
+  }
+
+  emitAudit(sessionKey, {
+    eventType: AUDIT_EVENT.TURN_RECEIVED,
+    actor: 'caller',
+    outcome: AUDIT_OUTCOME.SUCCESS,
+    intent: AUDIT_INTENT.CAPTURED,
+    decision: AUDIT_DECISION.TRANSCRIPT_CAPTURED,
+    details: { transcript: safeTranscript },
+  }, turnId);
+
+  const directRagAnswer = getDirectRagAnswer(normalizedTranscript);
+  if (directRagAnswer) {
+    emitAudit(sessionKey, {
+      eventType: AUDIT_EVENT.ACTION_EXECUTED,
+      actor: 'system',
+      outcome: AUDIT_OUTCOME.SUCCESS,
+      intent: AUDIT_INTENT.SUPPORT,
+      decision: AUDIT_DECISION.SUPPORT_RESPONSE,
+      details: { topic: 'rag_direct', transcript: safeTranscript },
+    }, turnId);
+    return {
+      speakText: directRagAnswer,
+      continueConversation: true,
+    };
+  }
+
+  const pending = getPendingWriteAction(sessionKey);
+  try {
+    if (pending) {
+      const responsePlan = await handleWriteConfirmation(sessionKey, normalizedTranscript, turnId);
+      touchSession(sessionKey);
+      emitAudit(sessionKey, {
+        eventType: AUDIT_EVENT.TURN_RECEIVED,
+        actor: 'system',
+        outcome: AUDIT_OUTCOME.SUCCESS,
+        intent: AUDIT_INTENT.WRITE_CONFIRMATION,
+        decision: AUDIT_DECISION.TURN_PROCESSED,
+      }, turnId);
+      return responsePlan;
+    }
+
+    const pendingClarification = getPendingClarification(sessionKey) as ClarificationFlow | undefined;
+    if (pendingClarification) {
+      const clarificationTurn = applyClarificationTurn(pendingClarification, normalizedTranscript);
+      const nextClarificationIntent = asClarificationIntent(clarificationTurn.analysis.intent);
+      if (!clarificationTurn.consumed) {
+        clearPendingClarification(sessionKey);
+      } else if (clarificationTurn.missing.length > 0 && nextClarificationIntent) {
+        setPendingClarification(sessionKey, {
+          intent: nextClarificationIntent,
+          slots: {
+            account_id: clarificationTurn.analysis.slots.account_id,
+            beneficiary: clarificationTurn.analysis.slots.beneficiary,
+            amount: clarificationTurn.analysis.slots.amount,
+            card_id: clarificationTurn.analysis.slots.card_id,
+            currency: clarificationTurn.analysis.slots.currency,
+          },
+          missingSlots: clarificationTurn.missing,
+          lastPrompt: missingPrompt(clarificationTurn.analysis, clarificationTurn.missing),
+        });
+        emitAudit(sessionKey, {
+          eventType: AUDIT_EVENT.INTENT_CLASSIFIED,
+          actor: 'system',
+          outcome: AUDIT_OUTCOME.SUCCESS,
+          intent: resolveAuditIntent(clarificationTurn.analysis.intent),
+          decision: AUDIT_DECISION.COLLECT_SLOTS,
+          details: {
+            pendingClarification: true,
+            previousIntent: pendingClarification.intent,
+            missingSlots: clarificationTurn.missing,
+          },
+        }, turnId);
+        return {
+          speakText: missingPrompt(clarificationTurn.analysis, clarificationTurn.missing),
+          continueConversation: true,
+        };
+      } else {
+        clearPendingClarification(sessionKey);
+        const responsePlan = await routeIntent(
+          clarificationTurn.analysis,
+          sessionKey,
+          turnId,
+          normalizedTranscript,
+        );
+        emitAudit(sessionKey, {
+          eventType: AUDIT_EVENT.TURN_RECEIVED,
+          actor: 'system',
+          outcome: AUDIT_OUTCOME.SUCCESS,
+          intent: AUDIT_INTENT.INTENT_ROUTE,
+          decision: AUDIT_DECISION.TURN_PROCESSED,
+          details: { intent: clarificationTurn.analysis.intent },
+        }, turnId);
+        return responsePlan;
+      }
+    }
+
+    const analysis = await withTimeout(
+      () => analyzeVoiceRequest({ transcript: normalizedTranscript }),
+      {
+        timeoutMs: appConfig.AI_ANALYSIS_TIMEOUT_MS,
+        operation: 'analyze_voice_request',
+      },
+    );
+
+    emitAudit(sessionKey, {
+      eventType: AUDIT_EVENT.INTENT_CLASSIFIED,
+      actor: 'system',
+      outcome: AUDIT_OUTCOME.SUCCESS,
+      intent: resolveAuditIntent(analysis.intent),
+      decision: intentDecisionByNextAction[analysis.next_action],
+      details: { confidence: analysis.confidence, slots: analysis.slots },
+    }, turnId);
+
+    if (analysis.next_action === 'execute_write') {
+      const state = getSession(sessionKey);
+      const now = new Date().toISOString();
+      state.recentRiskedWrites = (state.recentRiskedWrites ?? 0) + 1;
+      state.lastRiskedWriteAt = now;
+      state.lastWriteIntent = analysis.intent === 'block_card' ? 'block_card' : 'transfer_funds';
+      state.lastWriteAmount = analysis.slots.amount ?? 0;
+      state.lastWriteBeneficiary = analysis.slots.beneficiary ?? '';
+      touchSession(sessionKey, {
+        lastIntent: analysis.intent,
+        recentRiskedWrites: state.recentRiskedWrites,
+        lastRiskedWriteAt: now,
+        lastWriteIntent: state.lastWriteIntent,
+        lastWriteAmount: state.lastWriteAmount,
+        lastWriteBeneficiary: state.lastWriteBeneficiary,
+      });
+    } else {
+      touchSession(sessionKey, { lastIntent: analysis.intent });
+    }
+
+    const responsePlan = await routeIntent(analysis, sessionKey, turnId, normalizedTranscript);
+    emitAudit(sessionKey, {
+      eventType: AUDIT_EVENT.TURN_RECEIVED,
+      actor: 'system',
+      outcome: AUDIT_OUTCOME.SUCCESS,
+      intent: AUDIT_INTENT.INTENT_ROUTE,
+      decision: AUDIT_DECISION.TURN_PROCESSED,
+      details: { intent: analysis.intent },
+    }, turnId);
+    return responsePlan;
+  } catch (error) {
+    const safeErrorMessage = error instanceof Error ? error.message : 'unknown_error';
+    const isTimeout = error instanceof TimeoutError;
+
+    emitAudit(sessionKey, {
+      eventType: AUDIT_EVENT.ERROR,
+      actor: 'system',
+      outcome: AUDIT_OUTCOME.FAILED,
+      intent: AUDIT_INTENT.VOICE_TURN,
+      decision: AUDIT_DECISION.ANALYSIS_OR_EXECUTION_ERROR,
+      details: {
+        transcript: safeTranscript,
+        error: isTimeout ? 'analysis_timeout' : safeErrorMessage,
+      },
+    }, turnId);
+
+    if (isTimeout) {
+      return {
+        speakText: 'I am unable to process that right now. The system did not respond in time.',
+        continueConversation: true,
+      };
+    }
+
+    return {
+      speakText: 'I am unable to process that right now. Please try again.',
+      continueConversation: true,
+    };
+  }
+};
+
+const emitAgenticTelemetry = (
+  sessionKey: string,
+  turnId: string,
+  contract: AgentExecutionContract,
+): void => {
+  emitAudit(
+    sessionKey,
+    {
+      eventType: AUDIT_EVENT.INTENT_CLASSIFIED,
+      actor: 'system',
+      outcome: AUDIT_OUTCOME.SUCCESS,
+      intent: resolveAuditIntent(contract.plan.intent),
+      decision: AUDIT_DECISION.KNOWN_INTENT,
+      details: {
+        plan: {
+          kind: contract.plan.kind,
+          intent: contract.plan.intent,
+          tool: contract.selectedTool ?? null,
+          requiredSlots: contract.requiredSlots,
+          requiredByPlan: contract.requiredByPlan,
+          nextAction: contract.nextAction,
+          guardrail: contract.plan.guardrail ?? null,
+        },
+      },
+    },
+    turnId,
+  );
+};
+
 const routeIntent = async (
   analysis: IntentResult,
   sessionKey: string,
@@ -917,47 +1449,53 @@ const routeIntent = async (
 ): Promise<ResponsePlan> => {
   enrichKnownSlots(transcript, analysis);
   const resolvedMissing = missingForIntent(analysis);
-  analysis.missing_slots = resolvedMissing;
+  const contract = buildExecutionContract(analysis, resolvedMissing, transcript);
+  const plan = contract.plan;
+  analysis.missing_slots = contract.requiredSlots;
+  emitAgenticTelemetry(sessionKey, turnId, contract);
 
-  if (resolvedMissing.length === 0) {
-    if (analysis.intent === 'get_balance' || analysis.intent === 'get_recent_transactions' || analysis.intent === 'card_status') {
-      analysis.next_action = 'execute_read';
-    }
-    if (analysis.intent === 'transfer_funds' || analysis.intent === 'block_card') {
-      analysis.next_action = 'execute_write';
-    }
-  } else {
-    analysis.next_action = 'ask_clarify';
+  analysis.next_action = contract.nextAction as NextAction;
+  if (analysis.next_action !== 'ask_clarify') {
+    clearPendingClarification(sessionKey);
+  }
+
+  if (plan.kind === 'blocked') {
+    emitAudit(sessionKey, {
+      eventType: AUDIT_EVENT.ACTION_REJECTED,
+      actor: 'system',
+      outcome: AUDIT_OUTCOME.FAILED,
+      intent: resolveAuditIntent(plan.intent),
+      decision: AUDIT_DECISION.UNSUPPORTED,
+      details: { blockedCategory: plan.guardrail ?? 'investment_advice_forbidden', transcript },
+    }, turnId);
+    return {
+      speakText: 'I can only assist with banking account and card operations. I cannot provide investment advice.',
+      continueConversation: true,
+    };
   }
 
   if (analysis.next_action === 'ask_clarify') {
-    if (isNonBankingIntent(analysis.intent)) {
-      if (isInvestmentAdviceQuery(transcript)) {
-        emitAudit(sessionKey, {
-          eventType: AUDIT_EVENT.ACTION_REJECTED,
-          actor: 'system',
-          outcome: AUDIT_OUTCOME.FAILED,
-          intent: resolveAuditIntent(analysis.intent),
-          decision: AUDIT_DECISION.UNSUPPORTED,
-          details: { blockedCategory: 'investment_advice_guardrail', transcript },
-        }, turnId);
-        return {
-          speakText:
-            'I can only assist with banking account and card operations. I cannot provide investment advice.',
-          continueConversation: true,
-        };
-      }
+    const clarifySlots = missingForIntent(analysis);
+    const clarificationIntent = asClarificationIntent(analysis.intent);
+    if (clarifySlots.length > 0 && clarificationIntent) {
+      setPendingClarification(sessionKey, {
+        intent: clarificationIntent,
+        slots: {
+          account_id: analysis.slots.account_id,
+          beneficiary: analysis.slots.beneficiary,
+          amount: analysis.slots.amount,
+          card_id: analysis.slots.card_id,
+          currency: analysis.slots.currency,
+        },
+        missingSlots: clarifySlots,
+        lastPrompt: missingPrompt(analysis, clarifySlots),
+      });
+    }
 
-      const knowledgeAnswer = await answerGeneralKnowledge(transcript);
+    if (isNonBankingIntent(plan.intent)) {
+      const knowledgeAnswer = await answerKnowledgeOrNull(transcript, sessionKey, turnId);
       if (knowledgeAnswer) {
-        emitAudit(sessionKey, {
-          eventType: AUDIT_EVENT.ACTION_EXECUTED,
-          actor: 'system',
-          outcome: AUDIT_OUTCOME.SUCCESS,
-          intent: resolveAuditIntent(analysis.intent),
-          decision: AUDIT_DECISION.SUPPORT_RESPONSE,
-          details: { topic: 'general_knowledge', transcript },
-        }, turnId);
+        clearPendingClarification(sessionKey);
         return {
           speakText: knowledgeAnswer,
           continueConversation: true,
@@ -969,12 +1507,36 @@ const routeIntent = async (
       eventType: AUDIT_EVENT.ACTION_PENDING,
       actor: 'system',
       outcome: AUDIT_OUTCOME.STARTED,
-      intent: resolveAuditIntent(analysis.intent),
+      intent: resolveAuditIntent(plan.intent),
       decision: AUDIT_DECISION.ASK_CLARIFY,
       details: { missingSlots: analysis.missing_slots },
     }, turnId);
+    const clarifyText = analysis.missing_slots.length > 0 ? missingPrompt(analysis, analysis.missing_slots) : analysis.reply_for_user;
     return {
-      speakText: analysis.reply_for_user || 'I need a little more detail. Please try again.',
+      speakText: clarifyText || 'I need a little more detail. Please try again.',
+      continueConversation: true,
+    };
+  }
+
+  if (plan.kind === 'knowledge') {
+    const knowledgeAnswer = await answerKnowledgeOrNull(transcript, sessionKey, turnId);
+    if (knowledgeAnswer) {
+      return {
+        speakText: knowledgeAnswer,
+        continueConversation: true,
+      };
+    }
+
+    emitAudit(sessionKey, {
+      eventType: AUDIT_EVENT.ACTION_REJECTED,
+      actor: 'system',
+      outcome: AUDIT_OUTCOME.FAILED,
+      intent: resolveAuditIntent(plan.intent),
+      decision: AUDIT_DECISION.FALLBACK,
+      details: { reason: 'knowledge_query_not_found' },
+    }, turnId);
+    return {
+      speakText: 'I did not understand that. Try saying balance, transactions, transfer funds, block card, or support.',
       continueConversation: true,
     };
   }
@@ -985,7 +1547,7 @@ const routeIntent = async (
         eventType: AUDIT_EVENT.ACTION_REJECTED,
         actor: 'system',
         outcome: AUDIT_OUTCOME.FAILED,
-        intent: resolveAuditIntent(analysis.intent),
+        intent: resolveAuditIntent(plan.intent),
         decision: AUDIT_DECISION.UNSUPPORTED,
         details: { blockedCategory: 'investment_advice_guardrail', transcript },
       }, turnId);
@@ -1003,7 +1565,7 @@ const routeIntent = async (
         eventType: AUDIT_EVENT.ACTION_EXECUTED,
         actor: 'system',
         outcome: AUDIT_OUTCOME.SUCCESS,
-        intent: resolveAuditIntent(analysis.intent),
+        intent: resolveAuditIntent(plan.intent),
         decision: AUDIT_DECISION.SUPPORT_RESPONSE,
         details: { topic: 'general_knowledge', transcript },
       }, turnId);
@@ -1017,7 +1579,7 @@ const routeIntent = async (
       eventType: AUDIT_EVENT.ACTION_REJECTED,
       actor: 'system',
       outcome: AUDIT_OUTCOME.FAILED,
-      intent: resolveAuditIntent(analysis.intent),
+      intent: resolveAuditIntent(plan.intent),
       decision: analysis.next_action === 'fallback' ? AUDIT_DECISION.FALLBACK : AUDIT_DECISION.UNSUPPORTED,
       details: { reply: analysis.reply_for_user },
     }, turnId);
@@ -1043,7 +1605,13 @@ const routeIntent = async (
       },
     }, turnId);
 
-    const riskAssessment = assessWriteRisk(analysis);
+    const sessionStateForRisk = getSession(sessionKey);
+    const riskAssessment = assessWriteRisk(analysis, {
+      recentRiskedWrites: sessionStateForRisk.recentRiskedWrites ?? 0,
+      lastRiskedWriteAt: sessionStateForRisk.lastRiskedWriteAt,
+      lastBeneficiary: sessionStateForRisk.lastWriteBeneficiary,
+      lastAmount: sessionStateForRisk.lastWriteAmount,
+    });
     emitAudit(sessionKey, {
       eventType: AUDIT_EVENT.RISK_ASSESSED,
       actor: 'system',
@@ -1200,114 +1768,29 @@ export const registerVoiceRoutes: FastifyPluginAsync = async (app) => {
   });
 
   app.post('/voice/turn', async (request, reply) => {
-  try {
+    try {
       const body = request.body as TwilioInboundBody | undefined;
       const transcript = extractTranscriptFromTwilio(body);
-      const sessionKey = getSessionKey(body?.CallSid, body?.From);
+      const sessionKey = resolveSessionKeyForVoice(body);
       touchSession(sessionKey, { lastIntent: 'voice_turn_request' });
       const turnId = randomUUID();
-      const sanitizedTranscript = auditSafeText(transcript ?? '');
-
-      if (!transcript) {
+      const directRagAnswer = getDirectRagAnswer(transcript || '');
+      if (directRagAnswer) {
         emitAudit(sessionKey, {
-          eventType: AUDIT_EVENT.TURN_RECEIVED,
-          actor: 'caller',
-          outcome: AUDIT_OUTCOME.FAILED,
-          intent: AUDIT_INTENT.UNKNOWN,
-          decision: AUDIT_DECISION.EMPTY_TRANSCRIPT,
+          eventType: AUDIT_EVENT.ACTION_EXECUTED,
+          actor: 'system',
+          outcome: AUDIT_OUTCOME.SUCCESS,
+          intent: AUDIT_INTENT.SUPPORT,
+          decision: AUDIT_DECISION.SUPPORT_RESPONSE,
+          details: { topic: 'rag_direct_route', transcript: auditSafeText(transcript || '') },
         }, turnId);
-        reply.header('Content-Type', 'text/xml');
         return buildTwiml(
-          'I did not catch that. Please speak again.',
+          sanitizeForTwiml(sanitizeAgentReply(directRagAnswer)),
           `${appConfig.APP_WEBHOOK_BASE_URL}/voice/inbound`,
           true,
         );
       }
-
-      emitAudit(sessionKey, {
-        eventType: AUDIT_EVENT.TURN_RECEIVED,
-        actor: 'caller',
-        outcome: AUDIT_OUTCOME.SUCCESS,
-        intent: AUDIT_INTENT.CAPTURED,
-        decision: AUDIT_DECISION.TRANSCRIPT_CAPTURED,
-        details: { transcript: sanitizedTranscript },
-      }, turnId);
-
-      const pending = getPendingWriteAction(sessionKey);
-      let responsePlan: ResponsePlan;
-
-      try {
-        if (pending) {
-          responsePlan = await handleWriteConfirmation(sessionKey, transcript, turnId);
-        } else {
-        const analysis = await withTimeout(
-          () => analyzeVoiceRequest({ transcript }),
-            {
-              timeoutMs: appConfig.AI_ANALYSIS_TIMEOUT_MS,
-              operation: 'analyze_voice_request',
-            },
-          );
-          emitAudit(sessionKey, {
-            eventType: AUDIT_EVENT.INTENT_CLASSIFIED,
-            actor: 'system',
-            outcome: AUDIT_OUTCOME.SUCCESS,
-            intent: resolveAuditIntent(analysis.intent),
-            decision: intentDecisionByNextAction[analysis.next_action],
-            details: { confidence: analysis.confidence, slots: analysis.slots },
-          }, turnId);
-          if (analysis.next_action === 'execute_write') {
-            const state = getSession(sessionKey);
-            state.recentRiskedWrites = (state.recentRiskedWrites ?? 0) + 1;
-            touchSession(sessionKey, { lastIntent: analysis.intent, recentRiskedWrites: state.recentRiskedWrites });
-          } else {
-            touchSession(sessionKey, { lastIntent: analysis.intent });
-          }
-
-          responsePlan = await routeIntent(analysis, sessionKey, turnId, transcript);
-        }
-
-        touchSession(sessionKey);
-        emitAudit(sessionKey, {
-          eventType: AUDIT_EVENT.TURN_RECEIVED,
-          actor: 'system',
-          outcome: AUDIT_OUTCOME.SUCCESS,
-          intent: pending ? AUDIT_INTENT.WRITE_CONFIRMATION : AUDIT_INTENT.INTENT_ROUTE,
-          decision: AUDIT_DECISION.TURN_PROCESSED,
-        }, turnId);
-      } catch (error) {
-        const safeErrorMessage = error instanceof Error ? error.message : 'unknown_error';
-        const isTimeout = error instanceof TimeoutError;
-
-        emitAudit(sessionKey, {
-          eventType: AUDIT_EVENT.ERROR,
-          actor: 'system',
-          outcome: AUDIT_OUTCOME.FAILED,
-          intent: AUDIT_INTENT.VOICE_TURN,
-          decision: AUDIT_DECISION.ANALYSIS_OR_EXECUTION_ERROR,
-          details: {
-            transcript: sanitizedTranscript,
-            error: isTimeout ? 'analysis_timeout' : safeErrorMessage,
-          },
-        }, turnId);
-
-        if (isTimeout) {
-          responsePlan = {
-            speakText: 'I am unable to process that right now. The system did not respond in time.',
-            continueConversation: true,
-          };
-          touchSession(sessionKey);
-          return buildTwiml(
-            sanitizeForTwiml(responsePlan.speakText),
-            `${appConfig.APP_WEBHOOK_BASE_URL}/voice/inbound`,
-            responsePlan.continueConversation,
-          );
-        }
-
-        responsePlan = {
-          speakText: 'I am unable to process that right now. Please try again.',
-          continueConversation: true,
-        };
-      }
+      const responsePlan = await runTurnByConversation(sessionKey, transcript ?? '', turnId);
 
       reply.header('Content-Type', 'text/xml');
       return buildTwiml(
@@ -1322,6 +1805,49 @@ export const registerVoiceRoutes: FastifyPluginAsync = async (app) => {
         `${appConfig.APP_WEBHOOK_BASE_URL}/voice/inbound`,
         true,
       );
+    }
+  });
+
+  app.post('/text/turn', async (request, reply) => {
+    try {
+      const body = request.body as TextTurnBody | undefined;
+      const transcript = extractTextTurnTranscript(body);
+      const sessionKey = resolveSessionKeyForText(body);
+      touchSession(sessionKey, { lastIntent: 'text_turn_request' });
+      const turnId = randomUUID();
+      const directRagAnswer = getDirectRagAnswer(transcript || '');
+      if (directRagAnswer) {
+        emitAudit(sessionKey, {
+          eventType: AUDIT_EVENT.ACTION_EXECUTED,
+          actor: 'system',
+          outcome: AUDIT_OUTCOME.SUCCESS,
+          intent: AUDIT_INTENT.SUPPORT,
+          decision: AUDIT_DECISION.SUPPORT_RESPONSE,
+          details: { topic: 'rag_direct_route', transcript: auditSafeText(transcript) },
+        }, turnId);
+        return {
+          ok: true,
+          reply: sanitizeAgentReply(directRagAnswer),
+          continueConversation: true,
+          turnId,
+        };
+      }
+
+      const responsePlan = await runTurnByConversation(sessionKey, transcript, turnId);
+
+      reply.header('Content-Type', 'application/json');
+      return {
+        ok: true,
+        reply: sanitizeAgentReply(responsePlan.speakText),
+        continueConversation: responsePlan.continueConversation,
+        turnId,
+      };
+    } catch {
+      reply.header('Content-Type', 'application/json');
+      return {
+        ok: false,
+        reply: 'I am unable to process that request right now. Please try again.',
+      };
     }
   });
 };

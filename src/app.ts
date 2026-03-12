@@ -2,6 +2,7 @@ import Fastify, { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { appConfig } from './config/env.js';
 import { logger } from './logger.js';
 import { buildTwiml } from './services/tts/twiml.js';
+import { finishRequest, startRequest } from './services/metrics/requestMetrics.js';
 
 const fallbackVoiceError = () =>
   buildTwiml(
@@ -25,8 +26,11 @@ const resolveRequestId = (request: FastifyRequest): string => {
 
 const isVoiceRequest = (request: FastifyRequest): boolean => request.url.startsWith('/voice/');
 
+const requestDuration = (startedAt: number): number => Math.max(0, Date.now() - startedAt);
+
 export function buildApp(): FastifyInstance {
   const app = Fastify({ logger: false });
+  const requestStartTimes = new WeakMap<object, number>();
 
   app.addContentTypeParser(
     'application/x-www-form-urlencoded',
@@ -82,6 +86,21 @@ export function buildApp(): FastifyInstance {
     const requestId = resolveRequestId(request);
     reply.header('x-request-id', requestId);
     logger.info({ reqId: requestId, path: request.url, method: request.method }, 'request_started');
+    requestStartTimes.set(request, Date.now());
+    startRequest();
+  });
+
+  app.addHook('onResponse', async (request, reply) => {
+    const startedAt = requestStartTimes.get(request);
+    const isSuccess = (reply.statusCode ?? 0) < 500;
+    if (typeof startedAt === 'number') {
+      finishRequest(isSuccess, requestDuration(startedAt));
+      requestStartTimes.delete(request);
+    }
+
+    if (!reply.getHeader('x-request-id')) {
+      reply.header('x-request-id', resolveRequestId(request));
+    }
   });
 
   app.addHook('onSend', async (request: FastifyRequest, reply: FastifyReply) => {

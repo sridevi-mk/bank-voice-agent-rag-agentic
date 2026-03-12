@@ -28,3 +28,44 @@ jobs:
 
       - name: Build
         run: npm run build
+
+      - name: Start app for smoke test
+        run: |
+          npm run start > /tmp/bank-voice-agent-ci.log 2>&1 &
+          APP_PID=$!
+          printf 'Waiting for service health...\\n'
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          if ! curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1; then
+            echo 'Health check failed'
+            cat /tmp/bank-voice-agent-ci.log
+            kill $APP_PID || true
+            exit 1
+          fi
+
+          curl -fsS -X POST http://127.0.0.1:3000/text/turn \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            --data "text=check balance for account 001&sessionId=ci" \
+            >/tmp/bank-voice-agent-smoke.json
+
+          cat /tmp/bank-voice-agent-smoke.json
+          if ! grep -q '"ok":true' /tmp/bank-voice-agent-smoke.json; then
+            echo 'Smoke response invalid'
+            cat /tmp/bank-voice-agent-ci.log
+            kill $APP_PID || true
+            exit 1
+          fi
+
+          if ! curl -fsS http://127.0.0.1:3000/ops/ping | grep -q '"ok":true'; then
+            echo 'Operator ping response invalid'
+            cat /tmp/bank-voice-agent-ci.log
+            kill $APP_PID || true
+            exit 1
+          fi
+
+          kill $APP_PID
